@@ -36,10 +36,6 @@ impl<'a> Logarithm<'a> {
         })
     }
 
-    pub(super) fn ending_at(row: &'a Row, index: usize) -> Option<Self> {
-        Self::starting_at(row, index.checked_sub(1)?)
-    }
-
     pub(super) fn has_script(&self, child: u64) -> bool {
         self.base
             .into_iter()

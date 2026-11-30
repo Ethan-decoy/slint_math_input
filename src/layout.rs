@@ -643,6 +643,7 @@ fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
             closed,
             ghost_open,
             body,
+            ..
         } => {
             let body = row_layout(body, size, depth);
             let width = (size * 0.25).max((body.ascent + body.descent) * 0.10);

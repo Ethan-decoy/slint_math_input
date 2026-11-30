@@ -320,7 +320,8 @@ fn copying_and_pasting_workflows_keeps_the_host_scope_and_history() {
     for workflow in workflows() {
         let mut source = Editor::new();
         finish(&mut source, &workflow.actions);
-        let copied = source.copy_latex();
+        let latex = source.copy_latex();
+        let copied = source.copy_for_clipboard();
         for nested in [false, true] {
             let mut host = Editor::new();
             host.apply(text(if nested { "z^" } else { "a+" })).unwrap();
@@ -336,9 +337,9 @@ fn copying_and_pasting_workflows_keeps_the_host_scope_and_history() {
             }
             host.apply(text("+b")).unwrap();
             let expected = if nested {
-                format!("z^{{{copied}}}+b")
+                format!("z^{{{latex}}}+b")
             } else {
-                format!("a+{copied}+b")
+                format!("a+{latex}+b")
             };
             assert_eq!(
                 host.latex().unwrap(),

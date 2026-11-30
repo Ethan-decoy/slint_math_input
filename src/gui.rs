@@ -9,7 +9,7 @@ use std::cell::RefCell;
 pub trait ClipboardAccess {
     /// Read plain text for an explicit paste operation.
     fn read_text(&mut self) -> Result<String, Error>;
-    /// Store a LaTeX fragment for copy or cut.
+    /// Store the formula text from [`Editor::copy_for_clipboard`] for copy or cut.
     fn write_text(&mut self, text: String) -> Result<(), Error>;
 }
 struct NativeClipboard(Option<arboard::Clipboard>);
@@ -195,7 +195,7 @@ impl MathInputController {
                 "z" => Some(Action::Undo),
                 "y" => Some(Action::Redo),
                 "c" | "x" => {
-                    let result = self.clipboard.write_text(self.editor.copy_latex());
+                    let result = self.clipboard.write_text(self.editor.copy_for_clipboard());
                     match result {
                         Ok(()) if text.eq_ignore_ascii_case("x") => {
                             self.error = None;

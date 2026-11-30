@@ -63,7 +63,9 @@ for field-by-field Tab navigation and explicit scope exit.
   the containing structure directly.
 - Shift extends selection. A selection crossing structural boundaries expands to
   whole atoms in the nearest shared row. Rendering, replacement and clipboard
-  export use that same normalized selection.
+  export use that same normalized selection. A pointer drag keeps its starting
+  position as it crosses rows, so returning to that point collapses the selection.
+  With a selection, delimiter keys wrap the selected expression.
 - Backspace after a fraction enters its denominator. Backspace at a fraction
   child's left boundary removes the fraction bar and preserves both rows. Delete
   at the corresponding right boundary follows the same preservation principle.
@@ -76,6 +78,9 @@ for field-by-field Tab navigation and explicit scope exit.
   superscript enters its subscript; `x_1^2` and `x^2_1` produce the same structure.
   The keypad's power and subscript buttons follow the same rule. Within a row or
   with a selection, those actions continue editing inside the active script.
+- From the end of a filled nested field, a closing delimiter can complete its
+  enclosing group. It can cross structures with filled fields and stops at a
+  group with a different delimiter.
 - The `logₐ` template starts in its base and includes a separate parenthesized
   argument. At the base's end, Right enters that argument; Tab, Escape and the
   keypad's exit command also advance from the base to the argument. Leaving the
@@ -109,10 +114,15 @@ for field-by-field Tab navigation and explicit scope exit.
   after keypad actions. Submit remains a separate host intent.
 - Ctrl/Cmd+A/C/X/V/Z, Shift+Z and Y implement selection, LaTeX clipboard exchange,
   undo and redo. Without a selection, Copy exports the whole formula and Cut
-  leaves it in place. Unsupported pasted LaTeX preserves the existing document.
-- One `Action` is one undo step. Native text commits are individual actions;
-  paste is one action. History stores at most 128 content-changing states. Cursor
-  movements alone do not create history entries. Restoring a draft is undoable.
+  leaves it in place. Empty mathematical fragments and unsupported LaTeX leave
+  the document and selection intact.
+- Pasting content or inserting several characters together takes one undo step.
+  A single typed key that expands a shortcut in structured mode also retains the
+  literal spelling for undo when it fits the document limits. History stores at
+  most 128 entries.
+  Undo restores the selection even when a replacement contains the same formula.
+  Cursor movements alone leave history intact. Importing LaTeX or restoring a
+  draft records changes to the document, caret, selection or shortcut continuation.
 - Consecutive Up/Down moves retain a preferred horizontal column. Successful edits,
   import/paste, Home/End, and structure exits reset it to the new caret position.
   Rejected edits preserve both the document and the previous navigation target.
@@ -164,6 +174,12 @@ selection are retained. Undo history and host presentation settings are not save
 `from_draft` validates before accepting data; `restore_draft` preserves the current
 editor on failure. Unknown versions/fields, invalid positions, duplicate row IDs,
 oversized documents and excessive nesting are rejected.
+
+Draft version 2 records the owner of a pending logarithm argument or typed
+root delimiter. The editor reads versions 1 and 2 and writes version 1 when
+there is no pending template delimiter. A delimiter in a version 1 draft is
+kept as ordinary grouping. Hosts that persist drafts should load them through
+`Editor::from_draft` to accept both versions.
 
 `save_draft_to` writes and synchronizes a temporary sibling before renaming it over
 the target. A failed save reports an error and does not intentionally delete the

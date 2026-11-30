@@ -1,5 +1,5 @@
 //! User-level continuous typing: command expansion, fields, grouping and history.
-use slint_math_input::{Action, Direction, Editor, Template};
+use slint_math_input::{Action, Direction, Editor, Position, Template};
 
 fn editor() -> Editor {
     let mut editor = Editor::new();
@@ -182,6 +182,7 @@ fn written_log_syntax_survives_automatic_expansion() {
 fn root_parentheses_close_the_root_before_the_next_operator() {
     for (text, expected) in [
         ("sqrt(3)/2", r"\frac{\sqrt{3}}{2}"),
+        ("√(3)/2", r"\frac{\sqrt{3}}{2}"),
         ("sqrt(3)+x", r"\sqrt{3}+x"),
         ("sqrt(sqrt(3))/2", r"\frac{\sqrt{\sqrt{3}}}{2}"),
         ("sqrt((a+b))/2", r"\frac{\sqrt{\left(a+b\right)}}{2}"),
@@ -189,6 +190,28 @@ fn root_parentheses_close_the_root_before_the_next_operator() {
         let mut editor = editor();
         typed(&mut editor, text);
         assert_eq!(editor.latex().unwrap(), expected, "{text}");
+    }
+}
+
+#[test]
+fn typed_root_and_logarithm_delimiters_close_after_nested_fields() {
+    for (input, expected) in [
+        ("sqrt(x^2)/2", r"\frac{\sqrt{x^{2}}}{2}"),
+        ("sqrt(1/2)/3", r"\frac{\sqrt{\frac{1}{2}}}{3}"),
+        ("log2(x^2)+y", r"\log_{2}\left(x^{2}\right)+y"),
+    ] {
+        let mut keys = editor();
+        typed(&mut keys, input);
+        assert_eq!(keys.latex().unwrap(), expected, "{input}");
+        let mut batch = editor();
+        let empty = batch.draft().unwrap();
+        batch.apply(Action::Insert(input.into())).unwrap();
+        let completed = keys.draft().unwrap();
+        assert_eq!(batch.draft().unwrap(), completed);
+        batch.apply(Action::Undo).unwrap();
+        assert_eq!(batch.draft().unwrap(), empty);
+        batch.apply(Action::Redo).unwrap();
+        assert_eq!(batch.draft().unwrap(), completed);
     }
 }
 
@@ -226,6 +249,59 @@ fn undo_restores_literal_command_then_redo_restores_its_template() {
 }
 
 #[test]
+fn redoing_a_typed_shortcut_restores_its_continuation() {
+    for (prefix, suffix, expected) in [
+        ("log", "(x)", r"\log \left(x\right)"),
+        ("sqrt", "(3)/2", r"\frac{\sqrt{3}}{2}"),
+    ] {
+        let mut editor = editor();
+        typed(&mut editor, prefix);
+        let mut uninterrupted = editor.clone();
+        typed(&mut uninterrupted, suffix);
+
+        editor.apply(Action::Undo).unwrap();
+        assert_eq!(editor.latex_preview(), prefix);
+        editor.apply(Action::Redo).unwrap();
+        typed(&mut editor, suffix);
+        assert_eq!(editor.latex().unwrap(), expected);
+        assert_eq!(editor.draft().unwrap(), uninterrupted.draft().unwrap());
+    }
+}
+
+#[test]
+fn undo_restores_a_typing_separator_before_retyping() {
+    let mut editor = editor();
+    typed(&mut editor, "p i");
+    assert_eq!(editor.latex().unwrap(), "pi");
+    editor.apply(Action::Undo).unwrap();
+    assert_eq!(editor.latex().unwrap(), "p");
+    typed(&mut editor, "i");
+    assert_eq!(editor.latex().unwrap(), "pi");
+}
+
+#[test]
+fn undoing_document_replacement_restores_the_shortcut_at_the_caret() {
+    let saved = Editor::new().draft().unwrap();
+    for operation in ["import", "paste", "restore"] {
+        let mut editor = editor();
+        typed(&mut editor, "sqrt");
+        match operation {
+            "import" => editor.import_latex(r"\alpha").unwrap(),
+            "paste" => editor.paste(r"\alpha").unwrap(),
+            "restore" => editor.restore_draft(&saved).unwrap(),
+            _ => unreachable!(),
+        }
+        editor.apply(Action::Undo).unwrap();
+        typed(&mut editor, "(3)/2");
+        assert_eq!(
+            editor.latex().unwrap(),
+            r"\frac{\sqrt{3}}{2}",
+            "{operation}"
+        );
+    }
+}
+
+#[test]
 fn exponent_scope_and_longer_function_names_remain_stable() {
     let mut editor = editor();
     typed(&mut editor, "P^n+m");
@@ -249,6 +325,376 @@ fn a_draft_keeps_template_fields_and_the_hosts_typing_policy() {
     editor.apply(Action::NextField(false)).unwrap();
     typed(&mut editor, "x");
     assert_eq!(editor.latex().unwrap(), r"\log_{2}\left(x\right)");
+}
+
+fn log_with_base() -> Editor {
+    let mut editor = editor();
+    typed(&mut editor, "log2");
+    editor
+}
+
+fn select_log_operator(editor: &mut Editor) {
+    editor.apply(Action::RootHome(false)).unwrap();
+    editor.apply(Action::Move(Direction::Right, true)).unwrap();
+    assert_eq!(editor.copy_latex(), r"\log_{2}");
+}
+
+#[test]
+fn opening_parenthesis_wraps_a_selection_before_an_unused_argument() {
+    let mut editor = log_with_base();
+    select_log_operator(&mut editor);
+    let mut from_template = editor.clone();
+    from_template.insert_catalog("parentheses").unwrap();
+    let before = editor.draft().unwrap();
+    typed(&mut editor, "(");
+    assert_eq!(editor.draft().unwrap(), from_template.draft().unwrap());
+    assert!(!editor.has_selection());
+    editor.apply(Action::Undo).unwrap();
+    assert_eq!(editor.draft().unwrap(), before);
+    editor.apply(Action::Redo).unwrap();
+    editor.apply(Action::End(false)).unwrap();
+    editor.apply(Action::Move(Direction::Left, false)).unwrap();
+    typed(&mut editor, "y");
+    assert_eq!(
+        editor.latex().unwrap(),
+        r"\left(\log_{2}\left(y\right)\right)"
+    );
+}
+
+#[test]
+fn completing_an_opening_at_a_collapsed_selection_clears_its_anchor() {
+    let mut editor = log_with_base();
+    editor.apply(Action::RootHome(false)).unwrap();
+    editor.apply(Action::Move(Direction::Right, true)).unwrap();
+    let gap = editor.cursor();
+    editor.set_position(gap, false).unwrap();
+    editor.set_position(gap, true).unwrap();
+    assert!(!editor.has_selection());
+    typed(&mut editor, "(x)");
+    assert_eq!(editor.latex().unwrap(), r"\log_{2}\left(x\right)");
+    assert!(editor.at_root());
+}
+
+#[test]
+fn deleting_the_log_preserves_an_explicit_delimiter_with_the_same_appearance() {
+    let automatic = log_with_base();
+    let mut explicit = log_with_base();
+    typed(&mut explicit, "()");
+    explicit.apply(Action::RootHome(false)).unwrap();
+    explicit
+        .set_position(
+            Position {
+                offset: 1,
+                ..explicit.cursor()
+            },
+            false,
+        )
+        .unwrap();
+    explicit.apply(Action::Delete).unwrap();
+    assert_eq!(automatic.latex_preview(), explicit.latex_preview());
+    assert_eq!(explicit.latex_preview(), r"\log_{2}\left.\right)");
+
+    for (source, expected) in [(automatic, ""), (explicit, r"\left.\right)")] {
+        let saved = source.draft().unwrap();
+        let draft: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(draft["version"], if expected.is_empty() { 2 } else { 1 });
+        let mut restored = Editor::from_draft(&saved).unwrap();
+        select_log_operator(&mut restored);
+        let before = restored.draft().unwrap();
+        restored.apply(Action::Backspace).unwrap();
+        assert_eq!(restored.latex_preview(), expected);
+        restored.apply(Action::Undo).unwrap();
+        assert_eq!(restored.draft().unwrap(), before);
+        restored.apply(Action::Redo).unwrap();
+        assert_eq!(restored.latex_preview(), expected);
+    }
+}
+
+#[test]
+fn wrapping_the_log_moves_its_pending_argument_with_it() {
+    for (template, expected) in [
+        (Template::Root, r"\sqrt{\log_{2}\left.\right)}"),
+        (Template::Fraction, r"\frac{\log_{2}\left.\right)}{}"),
+    ] {
+        let mut editor = log_with_base();
+        select_log_operator(&mut editor);
+        let before = editor.draft().unwrap();
+        editor.apply(Action::Template(template)).unwrap();
+        assert_eq!(editor.latex_preview(), expected);
+        editor.apply(Action::Undo).unwrap();
+        assert_eq!(editor.draft().unwrap(), before);
+        editor.apply(Action::Redo).unwrap();
+        assert_eq!(editor.latex_preview(), expected);
+    }
+
+    let mut editor = log_with_base();
+    editor.apply(Action::RootHome(false)).unwrap();
+    editor
+        .set_position(
+            Position {
+                offset: 1,
+                ..editor.cursor()
+            },
+            false,
+        )
+        .unwrap();
+    typed(&mut editor, "/");
+    assert_eq!(editor.latex_preview(), r"\frac{\log_{2}\left.\right)}{}");
+}
+
+#[test]
+fn square_captures_the_same_log_operand_with_and_without_selection() {
+    let mut selected = log_with_base();
+    select_log_operator(&mut selected);
+    selected.apply(Action::Template(Template::Square)).unwrap();
+    assert_eq!(selected.latex_preview(), r"{\log_{2}\left.\right)}^{2}");
+    for offset in [1, 2] {
+        let mut editor = log_with_base();
+        editor.apply(Action::RootHome(false)).unwrap();
+        editor
+            .set_position(
+                Position {
+                    offset,
+                    ..editor.cursor()
+                },
+                false,
+            )
+            .unwrap();
+        let before = editor.draft().unwrap();
+        editor.apply(Action::Template(Template::Square)).unwrap();
+        assert_eq!(
+            editor.draft().unwrap(),
+            selected.draft().unwrap(),
+            "{offset}"
+        );
+        assert!(editor.latex().is_err());
+        editor.apply(Action::Undo).unwrap();
+        assert_eq!(editor.draft().unwrap(), before);
+    }
+}
+
+#[test]
+fn structural_templates_keep_a_selected_pending_argument_with_its_logarithm() {
+    for (template, expected, after_edit) in [
+        (
+            Template::Square,
+            r"{\log_{2}\left.\right)}^{2}",
+            r"{\log_{2}\left.\right)}^{2}y",
+        ),
+        (
+            Template::Fraction,
+            r"\frac{\log_{2}\left.\right)}{}",
+            r"\frac{\log_{2}\left.\right)}{y}",
+        ),
+    ] {
+        let mut selected = log_with_base();
+        selected.apply(Action::RootEnd(false)).unwrap();
+        selected.apply(Action::Move(Direction::Left, true)).unwrap();
+        assert_eq!(selected.copy_latex(), r"\left.\right)");
+        let before = selected.draft().unwrap();
+        let mut reference = log_with_base();
+        select_log_operator(&mut reference);
+        reference.apply(Action::Template(template.clone())).unwrap();
+        selected.apply(Action::Template(template)).unwrap();
+        assert_eq!(selected.latex_preview(), expected);
+        assert_eq!(selected.draft().unwrap(), reference.draft().unwrap());
+        selected.apply(Action::Undo).unwrap();
+        assert_eq!(selected.draft().unwrap(), before);
+        selected.apply(Action::Redo).unwrap();
+        typed(&mut selected, "y");
+        assert_eq!(selected.latex_preview(), after_edit);
+    }
+
+    // An explicit selection replacement can remove just the unused argument.
+    let mut editor = log_with_base();
+    editor.apply(Action::RootEnd(false)).unwrap();
+    editor.apply(Action::Move(Direction::Left, true)).unwrap();
+    typed(&mut editor, "y");
+    assert_eq!(editor.latex().unwrap(), r"\log_{2}y");
+}
+
+#[test]
+fn power_after_an_unused_argument_edits_its_operator() {
+    let mut editor = log_with_base();
+    editor.apply(Action::RootEnd(false)).unwrap();
+    editor.apply(Action::Template(Template::Power)).unwrap();
+    typed(&mut editor, "3");
+    editor.apply(Action::NextField(false)).unwrap();
+    typed(&mut editor, "x");
+    assert_eq!(editor.latex().unwrap(), r"\log_{2}^{3}\left(x\right)");
+}
+
+#[test]
+fn batched_input_sees_the_same_delimiters_as_single_keys() {
+    let mut batch = log_with_base();
+    batch.apply(Action::RootHome(false)).unwrap();
+    batch
+        .set_position(
+            Position {
+                offset: 1,
+                ..batch.cursor()
+            },
+            false,
+        )
+        .unwrap();
+    let before = batch.draft().unwrap();
+    let mut keys = batch.clone();
+    typed(&mut keys, "x(y");
+    batch.apply(Action::Insert("x(y".into())).unwrap();
+    assert_eq!(batch.latex_preview(), r"\log_{2}x\left(y\right.");
+    assert!(batch.latex().is_err());
+    assert_eq!(batch.draft().unwrap(), keys.draft().unwrap());
+    batch.apply(Action::Undo).unwrap();
+    assert_eq!(batch.draft().unwrap(), before);
+    batch.apply(Action::Redo).unwrap();
+    assert_eq!(batch.draft().unwrap(), keys.draft().unwrap());
+}
+
+#[test]
+fn a_batch_ending_in_a_shortcut_is_one_undoable_edit() {
+    let mut editor = editor();
+    let empty = editor.draft().unwrap();
+    editor.apply(Action::Insert("sqrt".into())).unwrap();
+    editor.apply(Action::Undo).unwrap();
+    assert_eq!(editor.draft().unwrap(), empty);
+    editor.apply(Action::Redo).unwrap();
+    typed(&mut editor, "(3)/2");
+    assert_eq!(editor.latex().unwrap(), r"\frac{\sqrt{3}}{2}");
+}
+
+#[test]
+fn pasting_the_last_letter_of_a_shortcut_is_one_undoable_edit() {
+    for (prefix, suffix, latex) in [("p", "i", r"\pi"), ("m", "u", r"\mu"), ("si", "n", r"\sin")] {
+        let mut editor = editor();
+        typed(&mut editor, prefix);
+        let before = editor.draft().unwrap();
+        editor.paste(suffix).unwrap();
+        assert_eq!(editor.latex().unwrap(), latex);
+        let after = editor.draft().unwrap();
+        editor.apply(Action::Undo).unwrap();
+        assert_eq!(editor.draft().unwrap(), before);
+        editor.apply(Action::Redo).unwrap();
+        assert_eq!(editor.draft().unwrap(), after);
+    }
+}
+
+#[test]
+fn a_right_first_delimiter_starts_a_fresh_shortcut_outside_the_group() {
+    for close in [')', ']', '}', '⌋', '⌉', '⟩'] {
+        for prefix in ["ab ", "ab c"] {
+            for (word, expected) in [("pi", r"\pi"), ("sin", r"\sin")] {
+                let input = format!("{prefix}{close}{word}");
+                let mut reference = editor();
+                typed(&mut reference, &input.replace(' ', ""));
+                assert!(reference.latex_preview().ends_with(expected));
+                let mut separated = editor();
+                typed(&mut separated, &input);
+                assert_eq!(
+                    separated.draft().unwrap(),
+                    reference.draft().unwrap(),
+                    "{input}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn navigation_leaves_grouping_in_imported_roots_intact() {
+    let source = r"\sqrt{\left(x\right)}";
+    for exit in [Action::NextField(false), Action::Escape(Direction::Right)] {
+        let mut editor = editor();
+        editor.import_latex(source).unwrap();
+        let mut editor = Editor::from_draft(&editor.draft().unwrap()).unwrap();
+        editor.structured_typing = true;
+        editor.apply(Action::Move(Direction::Left, false)).unwrap();
+        editor.apply(Action::Move(Direction::Left, false)).unwrap();
+        let group = editor.cursor().row;
+        editor.apply(exit).unwrap();
+        assert_ne!(editor.cursor().row, group);
+        assert_eq!(editor.latex().unwrap(), source);
+        assert!(!editor.can_undo());
+    }
+}
+
+#[test]
+fn arrow_navigation_leaves_an_imported_half_delimiter_incomplete() {
+    let source = r"\log_{2}\left.x\right)";
+    let mut editor = editor();
+    editor.import_latex(source).unwrap();
+    editor.apply(Action::Move(Direction::Left, false)).unwrap();
+    assert_eq!(editor.latex_preview(), source);
+    assert!(editor.latex().is_err());
+}
+
+#[test]
+fn unfinished_root_shortcuts_survive_draft_restore() {
+    let mut editor = editor();
+    typed(&mut editor, "sqrt(3");
+    let saved = editor.draft().unwrap();
+    let draft: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(draft["version"], 2);
+    let mut restored = Editor::from_draft(&saved).unwrap();
+    restored.structured_typing = true;
+    typed(&mut restored, ")/2");
+    assert_eq!(restored.latex().unwrap(), r"\frac{\sqrt{3}}{2}");
+
+    let mut editor = self::editor();
+    editor.import_latex(r"\sqrt{}").unwrap();
+    editor.apply(Action::Move(Direction::Left, false)).unwrap();
+    typed(&mut editor, "(3)");
+    assert_eq!(editor.latex().unwrap(), r"\sqrt{\left(3\right)}");
+}
+
+#[test]
+fn closing_a_typed_root_at_the_caret_keeps_the_following_term() {
+    let mut editor = editor();
+    typed(&mut editor, "sqrt(12");
+    editor.apply(Action::Move(Direction::Left, false)).unwrap();
+    typed(&mut editor, ")+");
+    assert_eq!(editor.latex().unwrap(), r"\sqrt{1}+2");
+}
+
+#[test]
+fn version_one_drafts_keep_ambiguous_delimiters_and_completed_formulas() {
+    let mut editor = editor();
+    editor.import_latex(r"\log_{2}\left.\right)").unwrap();
+    let draft: serde_json::Value = serde_json::from_str(&editor.draft().unwrap()).unwrap();
+    assert_eq!(draft["version"], 1);
+    let mut restored = Editor::from_draft(&draft.to_string()).unwrap();
+    select_log_operator(&mut restored);
+    restored.apply(Action::Delete).unwrap();
+    assert_eq!(restored.latex_preview(), r"\left.\right)");
+
+    let mut completed = log_with_base();
+    completed.apply(Action::NextField(false)).unwrap();
+    typed(&mut completed, "x");
+    let draft: serde_json::Value = serde_json::from_str(&completed.draft().unwrap()).unwrap();
+    assert_eq!(draft["version"], 1);
+    assert!(draft["state"]["root"]["nodes"][1].get("pending").is_none());
+    let mut imported = Editor::new();
+    imported.import_latex(&completed.latex().unwrap()).unwrap();
+    let imported: serde_json::Value = serde_json::from_str(&imported.draft().unwrap()).unwrap();
+    assert_eq!(imported["version"], 1);
+    assert_eq!(
+        draft["state"]["root"]["nodes"][1]["kind"],
+        imported["state"]["root"]["nodes"][1]["kind"]
+    );
+}
+
+#[test]
+fn malformed_pending_delimiter_drafts_are_rejected_atomically() {
+    let mut editor = log_with_base();
+    let before = editor.draft().unwrap();
+    let valid: serde_json::Value = serde_json::from_str(&before).unwrap();
+    let mut old_version = valid.clone();
+    old_version["version"] = 1.into();
+    assert!(editor.restore_draft(&old_version.to_string()).is_err());
+
+    let mut wrong_owner = valid;
+    wrong_owner["state"]["root"]["nodes"][1]["pending"]["log_argument"] = 0.into();
+    assert!(editor.restore_draft(&wrong_owner.to_string()).is_err());
+    assert_eq!(editor.draft().unwrap(), before);
 }
 
 #[test]

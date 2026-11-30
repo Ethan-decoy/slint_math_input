@@ -8,7 +8,7 @@ use slint::{
     },
 };
 use slint_math_input::{
-    Action, Editor,
+    Action, Direction, Editor, Position,
     gui::{MathInputController, ViewData},
 };
 use std::{cell::RefCell, rc::Rc};
@@ -337,7 +337,7 @@ fn separate_host_instances_keep_focus_history_and_pointer_coordinates_independen
                 renderer.render(&mut scaled_pixels, width);
             });
             let geometry = second.borrow().editor.layout();
-            let start = slint_math_input::Position {
+            let start = Position {
                 row: second.borrow().editor.cursor().row,
                 offset: 0,
             };
@@ -362,6 +362,50 @@ fn separate_host_instances_keep_focus_history_and_pointer_coordinates_independen
             );
             assert_eq!(first.borrow().editor.latex().unwrap(), "x^{2}");
         }
+
+        let (origin, outside, anchor) = {
+            let mut state = second.borrow_mut();
+            let editor = &mut state.editor;
+            editor.import_latex(r"\frac{abc}{de}+z").unwrap();
+            let layout = editor.layout();
+            let far = layout.caret(editor.cursor()).unwrap().rect;
+            editor.apply(Action::RootHome(false)).unwrap();
+            editor.apply(Action::Move(Direction::Right, false)).unwrap();
+            let anchor = Position {
+                offset: 1,
+                ..editor.cursor()
+            };
+            let near = layout.caret(anchor).unwrap().rect;
+            let top = (200.0 - layout.height) / 2.0;
+            (
+                slint::LogicalPosition::new(412.0 + near.x, top + near.y + near.height * 0.5),
+                slint::LogicalPosition::new(442.0 + far.x, top + far.y + far.height * 0.5),
+                anchor,
+            )
+        };
+        ui.set_second_view(view(second.borrow().view(scale).unwrap()));
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: origin,
+            button: PointerEventButton::Left,
+        });
+        assert_eq!(second.borrow().editor.cursor(), anchor, "scale {scale}");
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: outside });
+        assert!(second.borrow().editor.has_selection(), "scale {scale}");
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: origin });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: origin,
+            button: PointerEventButton::Left,
+        });
+        assert!(!second.borrow().editor.has_selection(), "scale {scale}");
+        key(&ui, "y");
+        assert_eq!(
+            second.borrow().editor.latex().unwrap(),
+            r"\frac{aybc}{de}+z",
+            "scale {scale}"
+        );
+        assert_eq!(first.borrow().editor.latex().unwrap(), "x^{2}");
     }
     // A real Shift+Tab returns to the exponent, then Tab re-enters the argument.
     use slint::platform::Key;

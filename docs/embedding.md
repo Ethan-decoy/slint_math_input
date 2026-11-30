@@ -25,8 +25,9 @@ assert_eq!(restored.latex()?, r"\frac{1}{2}");
 # Ok::<(), slint_math_input::Error>(())
 ```
 
-Use `import_latex` to replace a document, `paste` to insert at its selection, and
-`restore_draft` for an undoable restoration. Display `Error` to the user; its optional
+Use `import_latex` to replace a document, `paste_latex` to insert a known LaTeX
+fragment at the selection, and `restore_draft` for an undoable restoration.
+Display `Error` to the user; its optional
 offset is a byte position in imported source. Save drafts at application-defined
 times with `save_draft_to`, or store the returned JSON in your own persistence layer.
 
@@ -210,13 +211,20 @@ in the logarithm moves past the entire call, and Shift+Escape moves before it.
 For ordinary scripts the fields are subscript then superscript. For an indexed
 root they are degree then radicand.
 Directions retain geometric navigation, and operators remain in scripts until
-the user moves out. Explicit parentheses in `sqrt(3)/2` delimit the root's argument.
-Undo immediately after a shortcut expansion restores its literal command.
+the user moves out. Typing `sqrt(x^2)/2` closes the radicand at `)`, so division
+applies to the whole root. Imported parentheses inside a root remain editable
+when navigating through them. Squaring or wrapping a logarithm's operator or its
+unused argument placeholder keeps them together. Deleting the operator removes
+its unused placeholder. Undo after a key expands a shortcut restores its literal
+spelling when it fits the document limits, or the preceding edit state otherwise.
+Redo restores the template and how the next key continues it. A batch of typed
+text follows the same editing rules as individual keys and has one undo step.
 
 Use `catalog::is_typing_command()` when handing unfinished native text to SMI.
-Keep prose and application submission policy in the host. Draft content and caret
-positions retain their existing schema; configure the host's typing policy after
-creating an editor from a draft. Shortcut matching buffers are session-local.
+Keep prose and application submission policy in the host. Configure the host's
+typing policy after creating an editor from a draft. Shortcut matching buffers
+before a delimiter is entered are session-local. See [draft versions](support.md#drafts-and-latex)
+for persisting a partially entered template.
 
 This opt-in behavior has software replay coverage; native input-method and
 assistive-technology validation remains subject to the support table below.
@@ -227,6 +235,12 @@ assistive-technology validation remains subject to the support table below.
 alive. Use `with_clipboard` with your own `ClipboardAccess` for embedded systems,
 application clipboard policy, or isolated tests. Clipboard reads only occur on an
 explicit paste shortcut. A failed cut does not delete the selected expression.
+
+Core-only hosts can write `editor.copy_for_clipboard()` and read with `editor.paste(text)`.
+For example, the text clipboard carries the literal letters `pi` as `$pi$`, while
+pasting plain `pi` uses the normal typing shortcuts. Each paste is one undo step.
+Use `copy_latex()` for raw LaTeX that will be embedded in another expression
+or passed directly to `paste_latex`.
 
 Use Slint component/image handles on the Slint UI thread. The pure `Editor` can be
 owned separately and its JSON exchanged with other threads. Presentations use

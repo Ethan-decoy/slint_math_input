@@ -90,6 +90,85 @@ fn paired_brackets_preserve_ghost_state_in_drafts() {
     assert_eq!(restored.latex().unwrap(), r"\left(x+1\right)");
 }
 
+fn start_log(editor: &mut Editor, keypad: bool) {
+    editor.structured_typing = true;
+    if keypad {
+        editor.insert_catalog("log-base").unwrap();
+    } else {
+        for key in ["l", "o", "g"] {
+            type_text(editor, key);
+        }
+    }
+}
+
+#[test]
+fn deleting_log_base_discards_the_empty_provisional_argument() {
+    for keypad in [false, true] {
+        let mut editor = Editor::new();
+        start_log(&mut editor, keypad);
+        let before = editor.draft().unwrap();
+        let restored = Editor::from_draft(&before).unwrap();
+
+        for mut editor in [editor, restored] {
+            editor.apply(Action::Backspace).unwrap();
+            assert_eq!(editor.latex_preview(), r"\log");
+            editor.apply(Action::Undo).unwrap();
+            assert_eq!(editor.draft().unwrap(), before);
+            editor.apply(Action::Redo).unwrap();
+            editor.apply(Action::Backspace).unwrap();
+            assert_eq!(editor.latex_preview(), "");
+        }
+    }
+}
+
+#[test]
+fn deleting_log_operator_discards_only_its_empty_provisional_argument() {
+    for deletion in [
+        Action::Backspace,
+        Action::Delete,
+        Action::Insert("x".into()),
+    ] {
+        let mut editor = Editor::new();
+        type_text(&mut editor, "a+");
+        start_log(&mut editor, false);
+        editor.apply(Action::Escape(Direction::Left)).unwrap();
+        editor.apply(Action::Move(Direction::Right, true)).unwrap();
+        let expected = if matches!(&deletion, Action::Insert(_)) {
+            "a+x"
+        } else {
+            "a+"
+        };
+        editor.apply(deletion).unwrap();
+        assert_eq!(editor.latex_preview(), expected);
+    }
+
+    let mut editor = Editor::new();
+    start_log(&mut editor, false);
+    editor.apply(Action::RootHome(false)).unwrap();
+    move_to(&mut editor, Direction::Right);
+    move_to(&mut editor, Direction::Right);
+    editor.apply(Action::Backspace).unwrap();
+    assert!(!editor.latex_preview().ends_with(r"\right)"));
+}
+
+#[test]
+fn deleting_log_operator_keeps_filled_arguments_and_independent_delimiters() {
+    for (operator, group) in [
+        (r"\log_2", r"\left(x\right)"),
+        (r"\log_2", r"\left(\right)"),
+        (r"\log_2", r"\left.\right]"),
+        (r"\log", r"\left.\right)"),
+    ] {
+        let mut editor = Editor::new();
+        editor.structured_typing = true;
+        editor.import_latex(&format!("{operator}{group}")).unwrap();
+        editor.apply(Action::RootHome(false)).unwrap();
+        editor.apply(Action::Move(Direction::Right, true)).unwrap();
+        editor.apply(Action::Backspace).unwrap();
+        assert_eq!(editor.latex_preview(), group, "{operator}{group}");
+    }
+}
+
 #[test]
 fn selection_replacement_and_undo_restore_content_and_selection() {
     let mut editor = Editor::new();
@@ -101,6 +180,53 @@ fn selection_replacement_and_undo_restore_content_and_selection() {
     assert_eq!(editor.latex().unwrap(), "abz");
     editor.apply(Action::Undo).unwrap();
     assert_eq!(editor.draft().unwrap(), draft);
+}
+
+#[test]
+fn typing_or_inserting_the_selected_atom_again_restores_its_selection_on_undo() {
+    for (latex, action) in [
+        ("x", Action::Insert("x".into())),
+        (r"\sin", Action::Function("sin".into())),
+        (r"\text{a}", Action::Template(Template::Text("a".into()))),
+    ] {
+        let mut editor = Editor::new();
+        editor.import_latex(latex).unwrap();
+        editor.apply(Action::SelectAll).unwrap();
+        let selected = editor.draft().unwrap();
+        editor.apply(action).unwrap();
+        assert_eq!(editor.latex().unwrap(), latex);
+        assert!(!editor.has_selection());
+        let after = editor.draft().unwrap();
+        editor.apply(Action::Undo).unwrap();
+        assert_eq!(editor.draft().unwrap(), selected);
+        editor.apply(Action::Redo).unwrap();
+        assert_eq!(editor.draft().unwrap(), after);
+    }
+}
+
+#[test]
+fn known_latex_and_clipboard_text_preserve_fragments_at_a_selection() {
+    for fragment in ["i", "pi", "a/b", r"x^{2}", r"\$"] {
+        let mut source = Editor::new();
+        source.import_latex(fragment).unwrap();
+        assert_eq!(source.copy_latex(), fragment);
+
+        let mut explicit = Editor::new();
+        explicit.structured_typing = true;
+        explicit.import_latex("px").unwrap();
+        explicit.apply(Action::Move(Direction::Left, true)).unwrap();
+        let before = explicit.draft().unwrap();
+        let mut clipboard = explicit.clone();
+
+        explicit.paste_latex(&source.copy_latex()).unwrap();
+        clipboard.paste(&source.copy_for_clipboard()).unwrap();
+        assert_eq!(explicit.latex().unwrap(), format!("p{fragment}"));
+        assert_eq!(clipboard.draft().unwrap(), explicit.draft().unwrap());
+        for target in [&mut clipboard, &mut explicit] {
+            target.apply(Action::Undo).unwrap();
+            assert_eq!(target.draft().unwrap(), before);
+        }
+    }
 }
 
 #[test]

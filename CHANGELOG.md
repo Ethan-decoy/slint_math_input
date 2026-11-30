@@ -6,6 +6,37 @@ All notable user-facing changes are recorded here, following
 
 ## [Unreleased]
 
+## [0.1.0-preview.7] - 2026-11-30
+
+### Added
+
+- Core-only hosts can use `Editor::copy_for_clipboard()` to transfer formulas
+  through a text clipboard and `Editor::paste_latex()` to insert a known LaTeX
+  fragment. The Slint controller handles the clipboard format automatically.
+
+### Fixed
+
+- Undo restores selected content after an equivalent replacement. Empty input
+  and empty LaTeX pastes preserve the selection and pointer drag.
+- LaTeX paste uses row identifiers only for structures inserted into a draft.
+- Preserve literal letters and inline slashes when copying formulas between
+  editors. Pasting the last letter of a shortcut can be undone in one step.
+- Recognize fresh shortcuts after a right delimiter wraps preceding input.
+  Undoing a shortcut at the document limit restores a valid draft.
+- Keep a logarithm and its unused argument together when a template wraps either
+  one. Deleting the operator removes its unused argument. Preserve explicitly
+  entered delimiters and imported root grouping during navigation.
+- Restore shortcut continuation through undo and redo. A batch of typed text
+  follows individual key semantics and has one undo step.
+- Preserve the start of a pointer drag across nested fields. Delimiter keys
+  wrap a selection and can close a matching group from a filled nested field.
+- Undo draft restores that change the caret, selection or shortcut continuation.
+
+Existing version 1 drafts load directly. A pending delimiter for a logarithm
+argument or a typed root call uses draft version 2. Other drafts continue to use
+version 1. Hosts that share drafts should upgrade their readers before exchanging
+version 2 drafts.
+
 ## [0.1.0-preview.6] - 2026-11-18
 
 ### Fixed
@@ -106,7 +137,8 @@ The public Rust interfaces and version-1 draft format remain compatible.
 This is a GitHub source preview, not a crates.io publication. See the
 [support table](docs/support.md) for verified behavior and remaining native checks.
 
-[Unreleased]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.6...HEAD
+[Unreleased]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.7...HEAD
+[0.1.0-preview.7]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.6...v0.1.0-preview.7
 [0.1.0-preview.6]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.5...v0.1.0-preview.6
 [0.1.0-preview.5]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.4...v0.1.0-preview.5
 [0.1.0-preview.4]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.2...v0.1.0-preview.4

@@ -139,6 +139,7 @@ pub(crate) fn export(row: &Row, strict: bool) -> Result<String, Error> {
                 closed,
                 ghost_open,
                 body,
+                ..
             } => {
                 if strict && (!closed || *ghost_open) {
                     return Err(Error::new(
@@ -221,7 +222,14 @@ pub(crate) fn export(row: &Row, strict: bool) -> Result<String, Error> {
     Ok(out.trim_end().to_owned())
 }
 
-pub(crate) fn parse(source: &str, first_id: u64) -> Result<(Row, u64), Error> {
+pub(crate) fn has_explicit_markup(source: &str) -> bool {
+    source.contains('\\')
+        || source.trim_start().starts_with('$')
+        || source.contains("^{")
+        || source.contains("_{")
+}
+
+pub(crate) fn parse(source: &str) -> Result<(Row, u64), Error> {
     if source.len() > MAX_BYTES {
         return Err(Error::new("LaTeX size limit exceeded"));
     }
@@ -236,7 +244,7 @@ pub(crate) fn parse(source: &str, first_id: u64) -> Result<(Row, u64), Error> {
         input,
         pos: 0,
         base,
-        next_id: first_id,
+        next_id: 0,
         depth: 0,
         count: 0,
     };
@@ -244,6 +252,22 @@ pub(crate) fn parse(source: &str, first_id: u64) -> Result<(Row, u64), Error> {
     row.validate(parser.next_id)?;
     Ok((row, parser.next_id))
 }
+
+pub(crate) fn parse_fragment(source: &str, mut next_id: u64) -> Result<(Vec<Node>, u64), Error> {
+    // The fragment's outer row and temporary TeX groups are not inserted.
+    // Give document IDs only to the child rows that survive parsing.
+    fn assign_child_ids(nodes: &mut [Node], next_id: &mut u64) {
+        for row in nodes.iter_mut().flat_map(Node::children_mut) {
+            row.id = *next_id;
+            *next_id += 1;
+            assign_child_ids(&mut row.nodes, next_id);
+        }
+    }
+    let (mut row, _) = parse(source)?;
+    assign_child_ids(&mut row.nodes, &mut next_id);
+    Ok((row.nodes, next_id))
+}
+
 #[derive(Clone, Copy)]
 enum Stop {
     End,
@@ -596,6 +620,7 @@ impl Parser<'_> {
             close: actual_close,
             closed,
             ghost_open,
+            pending: None,
             body,
         })
     }
@@ -700,6 +725,7 @@ impl Parser<'_> {
                     },
                     closed: true,
                     ghost_open: false,
+                    pending: None,
                     body,
                 })
             }

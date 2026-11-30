@@ -1,5 +1,5 @@
 //! Structural editing rules grounded in page observations and pinned DesQuill source.
-use slint_math_input::{Action, Direction, Editor};
+use slint_math_input::{Action, Direction, Editor, Template};
 
 fn insert(editor: &mut Editor, text: &str) {
     editor.apply(Action::Insert(text.into())).unwrap();
@@ -75,6 +75,68 @@ fn right_bracket_can_be_completed_by_its_left_partner() {
     insert(&mut editor, "(");
     assert_eq!(editor.latex().unwrap(), r"\left(x+1\right)");
 }
+
+#[test]
+fn a_closing_delimiter_can_leave_a_completed_nested_field() {
+    for (prefix, close, expected) in [
+        ("(1/2", ")", r"\left(\frac{1}{2}\right)"),
+        ("[x^2_1", "]", r"\left[x_{1}^{2}\right]"),
+        ("|x^2", "|", r"\left|x^{2}\right|"),
+        ("‖x^2", "‖", r"\left\lVert x^{2}\right\rVert"),
+    ] {
+        let mut editor = Editor::new();
+        insert(&mut editor, prefix);
+        let before = editor.draft().unwrap();
+        insert(&mut editor, close);
+        assert_eq!(editor.latex().unwrap(), expected, "{prefix}{close}");
+        assert!(editor.at_root());
+        action(&mut editor, Action::Undo);
+        assert_eq!(editor.draft().unwrap(), before);
+        action(&mut editor, Action::Redo);
+        assert_eq!(editor.latex().unwrap(), expected);
+        assert!(editor.at_root());
+    }
+}
+
+#[test]
+fn closing_through_a_nested_field_keeps_the_outer_tail_and_respects_inner_boundaries() {
+    let mut editor = Editor::new();
+    editor.import_latex(r"\left(x^2+z\right.").unwrap();
+    action(&mut editor, Action::RootHome(false));
+    for _ in 0..4 {
+        action(&mut editor, Action::Move(Direction::Right, false));
+    }
+    action(&mut editor, Action::End(false));
+    insert(&mut editor, ")");
+    insert(&mut editor, "y");
+    assert_eq!(editor.latex().unwrap(), r"\left(x^{2}\right)y+z");
+
+    for prefix in ["([x^2", "(1/"] {
+        let mut editor = Editor::new();
+        insert(&mut editor, prefix);
+        insert(&mut editor, ")");
+        assert!(!editor.at_root(), "{prefix}");
+        assert!(editor.latex().is_err(), "{prefix}");
+    }
+}
+
+#[test]
+fn symmetric_delimiters_wrap_selection_even_inside_a_matching_group() {
+    for (delimiter, template) in [("|", Template::Absolute), ("‖", Template::Norm)] {
+        let mut editor = Editor::new();
+        insert(&mut editor, &format!("{delimiter}x"));
+        action(&mut editor, Action::Home(true));
+        let selected = editor.draft().unwrap();
+        let mut reference = editor.clone();
+        action(&mut reference, Action::Template(template));
+        insert(&mut editor, delimiter);
+        assert_eq!(editor.draft().unwrap(), reference.draft().unwrap());
+        assert!(!editor.has_selection());
+        action(&mut editor, Action::Undo);
+        assert_eq!(editor.draft().unwrap(), selected);
+    }
+}
+
 #[test]
 fn inequality_backspace_restores_the_strict_operator() {
     let mut editor = Editor::new();
@@ -146,6 +208,39 @@ fn reversing_a_cross_structure_shift_selection_collapses_without_sticking() {
     assert_eq!(editor.latex().unwrap(), r"x\frac{1}{2}");
     action(&mut editor, Action::Undo);
     assert_eq!(editor.latex().unwrap(), r"\frac{1}{2}");
+}
+
+#[test]
+fn dragging_back_into_the_starting_field_preserves_the_pointer_anchor() {
+    let mut editor = Editor::new();
+    editor.import_latex(r"\frac{abc}{de}+z").unwrap();
+    let far = editor.layout().caret(editor.cursor()).unwrap().rect;
+    action(&mut editor, Action::RootHome(false));
+    action(&mut editor, Action::Move(Direction::Right, false));
+    action(&mut editor, Action::Move(Direction::Right, false));
+    let start = editor.cursor();
+    let near = editor.layout().caret(start).unwrap().rect;
+    let y = near.y + near.height * 0.5;
+
+    editor.pointer(near.x, y, false).unwrap();
+    assert_eq!(editor.cursor(), start);
+    editor
+        .pointer(far.x + 30.0, far.y + far.height * 0.5, true)
+        .unwrap();
+    assert_eq!(editor.copy_latex(), r"\frac{abc}{de}+z");
+    assert!(editor.apply(Action::Insert("\n".into())).is_err());
+    let selected = editor.draft().unwrap();
+    editor.apply(Action::Insert(String::new())).unwrap();
+    editor.paste("").unwrap();
+    editor.paste_latex(" \t ").unwrap();
+    editor.paste("$$\n$$").unwrap();
+    assert_eq!(editor.draft().unwrap(), selected);
+
+    editor.pointer(near.x, y, true).unwrap();
+    assert!(!editor.has_selection());
+    assert_eq!(editor.cursor(), start);
+    insert(&mut editor, "y");
+    assert_eq!(editor.latex().unwrap(), r"\frac{aybc}{de}+z");
 }
 
 #[test]

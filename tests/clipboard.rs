@@ -32,6 +32,71 @@ fn copy_cut_paste_and_undo_preserve_structural_fragments() {
     assert!(controller.key("z", true, true, false));
     assert_eq!(controller.editor.latex().unwrap(), r"\frac{1}{2}");
 }
+
+#[test]
+fn clipboard_fragments_keep_their_meaning_in_an_independent_editor() {
+    for (prefix, fragment, destination) in [("", "pi", ""), ("z+", "a/b", ""), ("z+", "i", "p")] {
+        let clipboard = Rc::new(RefCell::new(String::new()));
+        let mut source = MathInputController::with_clipboard(MemoryClipboard(clipboard.clone()));
+        source.editor.structured_typing = true;
+        source
+            .editor
+            .import_latex(&format!("{prefix}{fragment}"))
+            .unwrap();
+        if prefix.is_empty() {
+            source.keypad("key:copy", false);
+        } else {
+            for _ in fragment.chars() {
+                source
+                    .editor
+                    .apply(Action::Move(Direction::Left, true))
+                    .unwrap();
+            }
+            source.keypad("key:cut", false);
+            assert_eq!(source.editor.latex().unwrap(), prefix);
+        }
+        assert!(source.error.is_none());
+
+        let mut target = MathInputController::with_clipboard(MemoryClipboard(clipboard));
+        target.editor.structured_typing = true;
+        target.insert(destination);
+        let before = target.editor.draft().unwrap();
+        assert!(target.key("v", true, false, false));
+        assert!(target.error.is_none());
+        assert_eq!(
+            target.editor.latex().unwrap(),
+            format!("{destination}{fragment}")
+        );
+        assert!(target.key("z", true, false, false));
+        assert_eq!(target.editor.draft().unwrap(), before);
+    }
+}
+
+#[test]
+fn pasting_the_same_selected_text_starts_a_new_undo_branch() {
+    for payload in ["x", "$x$"] {
+        let clipboard = Rc::new(RefCell::new(payload.to_owned()));
+        let mut host = MathInputController::with_clipboard(MemoryClipboard(clipboard));
+        host.insert("x");
+        host.insert("+q");
+        host.key("z", true, false, false);
+        host.keypad("key:select-all", false);
+        let selected = host.editor.draft().unwrap();
+        assert!(host.editor.can_redo());
+
+        host.keypad("key:paste", false);
+        assert!(host.error.is_none());
+        assert_eq!(host.editor.latex().unwrap(), "x");
+        assert!(!host.editor.has_selection());
+        assert!(!host.editor.can_redo());
+        let after = host.editor.draft().unwrap();
+        host.key("z", true, false, false);
+        assert_eq!(host.editor.draft().unwrap(), selected);
+        host.key("y", true, false, false);
+        assert_eq!(host.editor.draft().unwrap(), after);
+    }
+}
+
 #[test]
 fn collapsed_shift_selection_cut_does_not_delete_an_adjacent_atom() {
     let clipboard = Rc::new(RefCell::new(String::new()));

@@ -1,8 +1,9 @@
 use crate::{
     Accent, Alphabet, Error, Layout, MatrixStyle, Rendered, catalog, latex,
-    model::{MAX_BYTES, MAX_DRAFT_BYTES, Node, Row, SYMBOLS},
+    model::{MAX_BYTES, MAX_DRAFT_BYTES, Node, PendingDelimiter, Row, SYMBOLS},
 };
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 mod fields;
 mod structured_input;
@@ -115,7 +116,8 @@ pub enum Template {
 /// A serializable user operation. Failed edits leave the editor unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
-    /// Type text using mathematical shortcuts. One action is one undo step.
+    /// Type text using mathematical shortcuts. In structured typing mode, an
+    /// individual key can also undo to the spelling before shortcut expansion.
     Insert(String),
     /// Insert one upright function name as a single editable atom.
     Function(String),
@@ -166,6 +168,34 @@ pub(crate) struct State {
     pub cursor: Position,
     pub anchor: Option<Position>,
 }
+impl State {
+    fn valid_position(&self, position: Position) -> bool {
+        self.root
+            .find(position.row)
+            .is_some_and(|row| position.offset <= row.nodes.len())
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        self.root.validate(self.next_id)?;
+        if !self.valid_position(self.cursor) || self.anchor.is_some_and(|p| !self.valid_position(p))
+        {
+            return Err(Error::new("Invalid draft cursor or selection"));
+        }
+        Ok(())
+    }
+
+    fn reconcile_delimiters(&mut self) -> bool {
+        self.root.reconcile_delimiters(|row, offset, removed| {
+            for position in std::iter::once(&mut self.cursor).chain(self.anchor.iter_mut()) {
+                if position.row == removed {
+                    *position = Position { row, offset };
+                } else if position.row == row && position.offset > offset {
+                    position.offset -= 1;
+                }
+            }
+        })
+    }
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Draft {
@@ -173,16 +203,42 @@ struct Draft {
     state: State,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingShortcut {
+    LogBase { row: u64, explicit: bool },
+    Radicand(u64),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TypingState {
+    pending: Option<PendingShortcut>,
+    barrier: Option<Position>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputSource {
+    Typing,
+    Paste,
+}
+
+#[derive(Clone, Debug)]
+struct EditSnapshot {
+    document: State,
+    typing: TypingState,
+}
+
 /// An independent mathematical document and its editing history.
 #[derive(Clone, Debug)]
 pub struct Editor {
     pub(crate) state: State,
-    undo: Vec<State>,
-    redo: Vec<State>,
+    undo: Vec<EditSnapshot>,
+    redo: Vec<EditSnapshot>,
     preferred_x: Option<f32>,
-    pending_log: Option<(u64, bool)>,
-    shortcut_barrier: Option<Position>,
-    shortcut_source: Option<State>,
+    // Crossing a structure projects the visible selection to whole atoms.
+    // Keep the original pointer anchor so dragging back can undo that projection.
+    pointer_anchor: Option<Position>,
+    typing: TypingState,
+    shortcut_source: Option<EditSnapshot>,
     /// Opt into typed logarithm/limit templates, field navigation and reversible
     /// shortcut expansion. Disabled by default for existing host integrations.
     pub structured_typing: bool,
@@ -221,8 +277,8 @@ impl Editor {
             undo: vec![],
             redo: vec![],
             preferred_x: None,
-            pending_log: None,
-            shortcut_barrier: None,
+            pointer_anchor: None,
+            typing: TypingState::default(),
             shortcut_source: None,
             structured_typing: false,
             font_size: 32.0,
@@ -261,7 +317,8 @@ impl Editor {
     pub fn latex_preview(&self) -> String {
         latex::export(&self.state.root, false).expect("permissive export")
     }
-    /// Export the selected fragment, or the entire expression if nothing is selected.
+    /// Export the selection or whole expression as raw LaTeX for [`Self::paste_latex`].
+    /// Use [`Self::copy_for_clipboard`] when transferring through a text clipboard.
     pub fn copy_latex(&self) -> String {
         if let Some((id, start, end)) = self.selection_range() {
             let row = self.row(id);
@@ -277,10 +334,30 @@ impl Editor {
             self.latex_preview()
         }
     }
+    /// Copy the selection or whole expression for [`Self::paste`]. Delimiters
+    /// identify fragments such as `pi` or `a/b` as LaTeX on a text-only clipboard.
+    ///
+    /// ```
+    /// use slint_math_input::Editor;
+    /// let mut source = Editor::new();
+    /// source.import_latex("a/b")?;
+    /// let mut target = Editor::new();
+    /// target.paste(&source.copy_for_clipboard())?;
+    /// assert_eq!(target.latex()?, "a/b");
+    /// # Ok::<(), slint_math_input::Error>(())
+    /// ```
+    pub fn copy_for_clipboard(&self) -> String {
+        let fragment = self.copy_latex();
+        if fragment.is_empty() || latex::has_explicit_markup(&fragment) {
+            fragment
+        } else {
+            format!("${fragment}$")
+        }
+    }
     /// Replace the document atomically with supported LaTeX. Empty arguments remain editable.
     pub fn import_latex(&mut self, source: &str) -> Result<(), Error> {
-        let (root, next_id) = latex::parse(source, 0)?;
-        let before = self.state.clone();
+        let (root, next_id) = latex::parse(source)?;
+        let before = self.snapshot();
         self.state = State {
             cursor: Position {
                 row: root.id,
@@ -290,47 +367,57 @@ impl Editor {
             next_id,
             anchor: None,
         };
-        self.validate()?;
+        if let Err(error) = self.validate() {
+            self.replace_snapshot(before);
+            return Err(error);
+        }
         self.preferred_x = None;
-        self.pending_log = None;
-        self.shortcut_barrier = None;
-        self.record(before);
+        self.pointer_anchor = None;
+        self.typing = TypingState::default();
+        self.record_replacement(before);
         Ok(())
     }
     /// Paste supported LaTeX or ordinary mathematical text at the selection.
     /// Parse errors preserve the existing expression and selection.
     pub fn paste(&mut self, source: &str) -> Result<(), Error> {
-        if source.contains('\\')
-            || source.trim_start().starts_with('$')
-            || source.contains("^{")
-            || source.contains("_{")
-        {
-            let (row, next_id) = latex::parse(source, self.state.next_id)?;
-            let before = self.state.clone();
-            self.state.next_id = next_id;
-            self.remove_selection();
-            self.splice(row.nodes);
-            if self.structured_typing {
-                self.confirm_log_argument();
-            }
-            if let Err(error) = self.validate() {
-                self.state = before;
-                return Err(error);
-            }
-            self.preferred_x = None;
-            self.pending_log = None;
-            self.shortcut_barrier = None;
-            self.record(before);
-            Ok(())
+        if latex::has_explicit_markup(source) {
+            self.paste_latex(source)
         } else {
-            self.apply(Action::Insert(source.into()))
+            self.apply_from(Action::Insert(source.into()), InputSource::Paste)
         }
     }
+    /// Insert a known LaTeX fragment at the selection as one edit. Bare letters
+    /// and inline slashes keep their LaTeX meaning. An empty fragment is a no-op.
+    pub fn paste_latex(&mut self, source: &str) -> Result<(), Error> {
+        let (nodes, next_id) = latex::parse_fragment(source, self.state.next_id)?;
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let before = self.snapshot();
+        self.state.next_id = next_id;
+        self.remove_selection();
+        self.splice(nodes);
+        self.state.reconcile_delimiters();
+        if let Err(error) = self.validate() {
+            self.replace_snapshot(before);
+            return Err(error);
+        }
+        self.preferred_x = None;
+        self.pointer_anchor = None;
+        self.typing = TypingState::default();
+        self.push_undo(before);
+        Ok(())
+    }
     /// Serialize a versioned draft, preserving holes, cursor, and selection.
+    /// Drafts with pending template delimiters use version 2. Other drafts use version 1.
     /// Undo history is session-local and is deliberately not persisted.
     pub fn draft(&self) -> Result<String, Error> {
         let draft = Draft {
-            version: 1,
+            version: if self.state.root.has_pending_delimiters() {
+                2
+            } else {
+                1
+            },
             state: self.state.clone(),
         };
         let mut bytes = Vec::new();
@@ -378,7 +465,7 @@ impl Editor {
         deserializer
             .end()
             .map_err(|e| Error::new(format!("Invalid draft: {e}")))?;
-        if draft.version != 1 {
+        if !matches!(draft.version, 1 | 2) {
             return Err(Error::new("Unsupported draft version"));
         }
         let editor = Self {
@@ -386,17 +473,20 @@ impl Editor {
             ..Self::new()
         };
         editor.validate()?;
+        if draft.version == 1 && editor.state.root.has_pending_delimiters() {
+            return Err(Error::new("Pending delimiters require draft version 2"));
+        }
         Ok(editor)
     }
     /// Restore a draft as an undoable edit, preserving this host's font size.
     pub fn restore_draft(&mut self, source: &str) -> Result<(), Error> {
         let incoming = Self::from_draft(source)?;
-        let before = self.state.clone();
+        let before = self.snapshot();
         self.state = incoming.state;
-        self.pending_log = None;
-        self.shortcut_barrier = None;
-        self.record(before);
+        self.typing = TypingState::default();
+        self.record_replacement(before);
         self.preferred_x = None;
+        self.pointer_anchor = None;
         Ok(())
     }
     /// Persist a draft with a same-directory temporary file and atomic replacement.
@@ -484,6 +574,7 @@ impl Editor {
                         body,
                         closed,
                         ghost_open,
+                        ..
                     } => format!(
                         "{}open {open} {} {}close {close}",
                         if *ghost_open { "ghost " } else { "" },
@@ -538,48 +629,68 @@ impl Editor {
     }
     /// Set a validated caret position. Invalid positions leave selection unchanged.
     pub fn set_position(&mut self, position: Position, extend: bool) -> Result<(), Error> {
-        if !self.valid_position(position) {
+        if !self.state.valid_position(position) {
             return Err(Error::new("Cursor does not belong to this document"));
+        }
+        if extend {
+            let origin = self.state.anchor.unwrap_or(self.state.cursor);
+            self.state.anchor = Some(*self.pointer_anchor.get_or_insert(origin));
+        } else {
+            self.pointer_anchor = None;
         }
         self.move_to(position, extend);
         self.preferred_x = None;
-        self.pending_log = None;
-        self.shortcut_barrier = None;
+        self.typing = TypingState::default();
         Ok(())
     }
     /// Apply one operation atomically, recording content changes for undo.
     pub fn apply(&mut self, action: Action) -> Result<(), Error> {
-        let input_state = (self.pending_log, self.shortcut_barrier);
-        self.shortcut_source = None;
-        if !matches!(action, Action::Insert(_)) {
-            self.pending_log = None;
-            self.shortcut_barrier = None;
+        self.apply_from(action, InputSource::Typing)
+    }
+    fn apply_from(&mut self, action: Action, source: InputSource) -> Result<(), Error> {
+        if matches!(&action, Action::Insert(text) if text.is_empty()) {
+            return Ok(());
         }
+        self.shortcut_source = None;
         if matches!(action, Action::Undo) {
-            if let Some(state) = self.undo.pop() {
-                self.redo.push(std::mem::replace(&mut self.state, state));
+            if let Some(snapshot) = self.undo.pop() {
+                let current = self.replace_snapshot(snapshot);
+                self.redo.push(current);
             }
             self.preferred_x = None;
+            self.pointer_anchor = None;
             return Ok(());
         }
         if matches!(action, Action::Redo) {
-            if let Some(state) = self.redo.pop() {
-                self.undo.push(std::mem::replace(&mut self.state, state));
+            if let Some(snapshot) = self.redo.pop() {
+                let current = self.replace_snapshot(snapshot);
+                self.undo.push(current);
             }
             self.preferred_x = None;
+            self.pointer_anchor = None;
             return Ok(());
         }
         let vertical_move = matches!(action, Action::Move(Direction::Up | Direction::Down, _));
         let preferred_x = self.preferred_x;
-        let before = self.state.clone();
-        if let Err(error) = self.apply_inner(action).and_then(|()| {
-            if self.structured_typing {
-                self.confirm_log_argument();
+        let before = self.snapshot();
+        let is_insert = matches!(action, Action::Insert(_));
+        let replaces_selection = self.has_selection()
+            && match &action {
+                // Spaces navigate between fields without inserting content.
+                Action::Insert(text) => text.bytes().any(|byte| byte != b' '),
+                Action::Template(_) | Action::Function(_) => true,
+                _ => false,
+            };
+        if !is_insert {
+            self.typing = TypingState::default();
+        }
+        if let Err(error) = self.apply_inner(action, source).and_then(|()| {
+            if !is_insert && self.state.root != before.document.root {
+                self.state.reconcile_delimiters();
             }
             self.validate()
         }) {
-            self.state = before;
-            (self.pending_log, self.shortcut_barrier) = input_state;
+            self.replace_snapshot(before);
             self.shortcut_source = None;
             self.preferred_x = preferred_x;
             return Err(error);
@@ -588,36 +699,53 @@ impl Editor {
         if !vertical_move {
             self.preferred_x = None;
         }
-        self.record(before);
-        if let Some(raw) = self.shortcut_source.take() {
-            self.record(raw);
+        self.pointer_anchor = None;
+        if replaces_selection {
+            self.record_replacement(before);
+        } else {
+            self.record(before);
+        }
+        if let Some(mut raw) = self.shortcut_source.take() {
+            raw.document.reconcile_delimiters();
+            // A shortcut may fit even when its unexpanded spelling exceeds a limit.
+            if raw.document.validate().is_ok() {
+                self.record(raw);
+            }
         }
         Ok(())
     }
     /// Check structural and cursor invariants; useful in operation replays.
     pub fn validate(&self) -> Result<(), Error> {
-        self.state.root.validate(self.state.next_id)?;
-        if !self.valid_position(self.state.cursor)
-            || self.state.anchor.is_some_and(|p| !self.valid_position(p))
-        {
-            return Err(Error::new("Invalid draft cursor or selection"));
-        }
-        Ok(())
+        self.state.validate()
     }
-    fn valid_position(&self, p: Position) -> bool {
-        self.state
-            .root
-            .find(p.row)
-            .is_some_and(|r| p.offset <= r.nodes.len())
-    }
-    fn record(&mut self, before: State) {
-        if before.root != self.state.root {
-            self.undo.push(before);
-            if self.undo.len() > 128 {
-                self.undo.remove(0);
-            }
-            self.redo.clear();
+    fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            document: self.state.clone(),
+            typing: self.typing,
         }
+    }
+    fn replace_snapshot(&mut self, snapshot: EditSnapshot) -> EditSnapshot {
+        EditSnapshot {
+            document: std::mem::replace(&mut self.state, snapshot.document),
+            typing: std::mem::replace(&mut self.typing, snapshot.typing),
+        }
+    }
+    fn record(&mut self, before: EditSnapshot) {
+        if before.document.root != self.state.root {
+            self.push_undo(before);
+        }
+    }
+    fn record_replacement(&mut self, before: EditSnapshot) {
+        if before.document != self.state || before.typing != self.typing {
+            self.push_undo(before);
+        }
+    }
+    fn push_undo(&mut self, before: EditSnapshot) {
+        self.undo.push(before);
+        if self.undo.len() > 128 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
     }
     fn row(&self, id: u64) -> &Row {
         self.state.root.find(id).expect("validated row")
@@ -669,25 +797,28 @@ impl Editor {
         let (b0, b1) = project(b);
         Some((common, a0.min(b0), a1.max(b1)))
     }
-    fn take_selection(&mut self) -> Option<Vec<Node>> {
+    fn take_selection(&mut self, capture_operand: bool) -> Option<Vec<Node>> {
         let (id, start, end) = self.selection_range()?;
+        let start = if capture_operand {
+            self.row(id).start_before_log_argument(start)
+        } else {
+            start
+        };
+        Some(self.take_range(id, start..end))
+    }
+    fn take_range(&mut self, row: u64, range: Range<usize>) -> Vec<Node> {
+        let offset = range.start;
         let nodes = self
             .state
             .root
-            .find_mut(id)
-            .expect("selected row")
-            .nodes
-            .drain(start..end)
-            .collect();
-        self.state.cursor = Position {
-            row: id,
-            offset: start,
-        };
-        self.state.anchor = None;
-        Some(nodes)
+            .find_mut(row)
+            .expect("edited row")
+            .take_edit_range(range);
+        self.move_to(Position { row, offset }, false);
+        nodes
     }
     fn remove_selection(&mut self) -> bool {
-        self.take_selection().is_some()
+        self.take_selection(false).is_some()
     }
     fn move_to(&mut self, position: Position, extend: bool) {
         if extend {
@@ -727,7 +858,7 @@ impl Editor {
             };
         }
     }
-    fn apply_inner(&mut self, action: Action) -> Result<(), Error> {
+    fn apply_inner(&mut self, action: Action, source: InputSource) -> Result<(), Error> {
         match action {
             Action::Function(name) => {
                 if name.is_empty()
@@ -744,14 +875,22 @@ impl Editor {
                 column_delta,
             } => self.resize_matrix(row_delta, column_delta)?,
             Action::Insert(text) => {
+                let characters = text.chars().take(crate::model::MAX_NODES + 1).count();
                 if text.len() > MAX_BYTES
-                    || text.chars().count() > crate::model::MAX_NODES
+                    || characters > crate::model::MAX_NODES
                     || text.chars().any(char::is_control)
                 {
                     return Err(Error::new("Input must be single-line mathematical text"));
                 }
+                // Each key sees the same document as it would in a standalone
+                // edit. The enclosing action commits one history snapshot.
+                let record_literal = source == InputSource::Typing && characters == 1;
+                let mut has_pending = self.state.root.has_pending_delimiters();
                 for ch in text.chars() {
-                    self.type_char(ch)?;
+                    self.type_char(ch, record_literal, &mut has_pending)?;
+                    if has_pending {
+                        has_pending = self.state.reconcile_delimiters();
+                    }
                 }
             }
             Action::Template(template) => {
@@ -853,9 +992,19 @@ impl Editor {
         }
         Ok(())
     }
-    fn type_char(&mut self, ch: char) -> Result<(), Error> {
-        self.shortcut_source = None;
-        if self.structured_typing && self.log_input(ch)? {
+    fn type_char(
+        &mut self,
+        ch: char,
+        record_literal: bool,
+        has_pending_delimiters: &mut bool,
+    ) -> Result<(), Error> {
+        // A separator applies to the current run of letters. A delimiter can
+        // move that run into a different row, making its old offset meaningless.
+        if !ch.is_ascii_alphabetic() {
+            self.typing.barrier = None;
+        }
+        let pending = self.typing.pending.take();
+        if self.structured_typing && self.log_input(ch, pending)? {
             return Ok(());
         }
         match ch {
@@ -863,6 +1012,15 @@ impl Editor {
             '^' => return self.template(Template::Power),
             '_' => return self.template(Template::Subscript),
             '(' | '[' | '{' | '⌊' | '⌈' | '⟨' => {
+                if ch == '('
+                    && self.structured_typing
+                    && pending == Some(PendingShortcut::Radicand(self.state.cursor.row))
+                    && self.current().nodes.is_empty()
+                    && !self.has_selection()
+                {
+                    *has_pending_delimiters = true;
+                    return self.open_root_call();
+                }
                 if self.fill_opening(ch) {
                     return Ok(());
                 }
@@ -875,23 +1033,18 @@ impl Editor {
                     _ => Template::Braces,
                 });
             }
-            '|' => {
-                if self.close_group('|') {
-                    return Ok(());
-                }
-                return self.template(Template::Absolute);
-            }
-            '‖' => {
+            '|' | '‖' => {
                 if self.close_group(ch) {
                     return Ok(());
                 }
-                return self.template(Template::Norm);
+                return self.template(if ch == '|' {
+                    Template::Absolute
+                } else {
+                    Template::Norm
+                });
             }
             ')' | ']' | '}' | '⌋' | '⌉' | '⟩' => {
-                if self.selection_range().is_none() && self.close_group(ch) {
-                    if self.structured_typing && ch == ')' {
-                        self.finish_root_call();
-                    }
+                if self.close_group(ch) {
                     return Ok(());
                 }
                 self.open_from_right(ch);
@@ -904,11 +1057,11 @@ impl Editor {
                     self.move_direction(Direction::Right, false);
                 }
                 if self.structured_typing {
-                    self.shortcut_barrier = Some(self.state.cursor);
+                    self.typing.barrier = Some(self.state.cursor);
                 }
                 return Ok(());
             }
-            '√' => return self.template(Template::Root),
+            '√' => return self.type_root_shortcut(),
             _ => {}
         }
         self.remove_selection();
@@ -945,11 +1098,11 @@ impl Editor {
                     matches!(self.row(parent).nodes[index], Node::Styled { .. })
                 });
         if ch.is_ascii_alphabetic() && !explicit_alphabet {
-            self.auto_command()?;
+            *has_pending_delimiters |= self.auto_command(record_literal)?;
         }
         Ok(())
     }
-    fn auto_command(&mut self) -> Result<(), Error> {
+    fn auto_command(&mut self, record_literal: bool) -> Result<bool, Error> {
         fn letters(node: &Node) -> Option<&str> {
             match node {
                 Node::Function { name } => Some(name),
@@ -963,7 +1116,7 @@ impl Editor {
         let mut start = end;
         while start > 0
             && letters(&self.current().nodes[start - 1]).is_some()
-            && self.shortcut_barrier.is_none_or(|barrier| {
+            && self.typing.barrier.is_none_or(|barrier| {
                 barrier.row != self.state.cursor.row || start > barrier.offset
             })
         {
@@ -1007,11 +1160,11 @@ impl Editor {
             .or_else(|| structural.filter(|_| structural_len >= function_len))
             .or(function)
         else {
-            return Ok(());
+            return Ok(false);
         };
         let mut from = boundary(name).expect("matched token boundary");
-        if self.structured_typing {
-            self.shortcut_source = Some(self.state.clone());
+        if self.structured_typing && record_literal {
+            self.shortcut_source = Some(self.snapshot());
         }
         if from > 0 && self.current().nodes[from - 1].text() == Some("\\") {
             from -= 1;
@@ -1021,50 +1174,95 @@ impl Editor {
         if symbol.is_some_and(|(command, _)| *command == name) {
             self.splice(vec![Node::symbol(symbol.expect("matched symbol").1)]);
         } else if structural == Some(name) {
-            self.template(catalog::typing_template(name).expect("matched structural shortcut"))?;
+            match catalog::typing_template(name).expect("matched structural shortcut") {
+                Template::Root => self.type_root_shortcut()?,
+                template => self.template(template)?,
+            }
         } else if self.structured_typing && name == "log" {
             self.template(Template::LogBase)?;
-            self.pending_log = Some((self.state.cursor.row, false));
+            self.typing.pending = Some(PendingShortcut::LogBase {
+                row: self.state.cursor.row,
+                explicit: false,
+            });
+            return Ok(true);
         } else if self.structured_typing && name == "lim" {
             self.template(Template::Limit(name.into()))?;
         } else {
             self.splice(vec![Node::Function { name: name.into() }]);
         }
-        Ok(())
+        Ok(false)
     }
     fn close_group(&mut self, close: char) -> bool {
-        if let Some((parent, index)) = self.state.root.parent(self.state.cursor.row)
-            && let Node::Group {
-                close: expected,
-                closed,
-                body,
-                ..
-            } = &mut self.state.root.find_mut(parent).expect("parent").nodes[index]
-            && *expected == close
-            && body.id == self.state.cursor.row
-        {
-            *closed = true;
-            let tail = body.nodes.split_off(self.state.cursor.offset);
-            self.state
-                .root
-                .find_mut(parent)
-                .expect("parent")
-                .nodes
-                .splice(index + 1..index + 1, tail);
-            self.state.cursor = Position {
+        if self.has_selection() {
+            return false;
+        }
+        let mut cursor = self.state.cursor;
+        let (parent, index) = loop {
+            let Some((parent, index)) = self.state.root.parent(cursor.row) else {
+                return false;
+            };
+            let node = &self.row(parent).nodes[index];
+            if let Node::Group {
+                close: expected, ..
+            } = node
+            {
+                if *expected != close {
+                    return false;
+                }
+                break (parent, index);
+            }
+            // A delimiter can close across filled fields only at the end of
+            // the active row. Project to the end of the node that owns it.
+            if node.children().any(|field| {
+                field.nodes.is_empty()
+                    || (field.id == cursor.row && field.nodes.len() != cursor.offset)
+            }) {
+                return false;
+            }
+            cursor = Position {
                 row: parent,
                 offset: index + 1,
             };
-            self.state.anchor = None;
+        };
+        if close == ')' && self.finish_root_call(cursor, true) {
             return true;
         }
-        false
+        let parent_row = self.state.root.find_mut(parent).expect("parent");
+        let Node::Group {
+            closed,
+            ghost_open,
+            pending,
+            body,
+            ..
+        } = &mut parent_row.nodes[index]
+        else {
+            unreachable!("resolved enclosing delimiter");
+        };
+        *closed = true;
+        if pending.take().is_some() && !body.nodes.is_empty() {
+            *ghost_open = false;
+        }
+        let end = body.end_after_log_argument(cursor.offset);
+        let tail = body.nodes.split_off(end);
+        parent_row.nodes.splice(index + 1..index + 1, tail);
+        self.move_to(
+            Position {
+                row: parent,
+                offset: index + 1,
+            },
+            false,
+        );
+        true
     }
     fn fill_opening(&mut self, open: char) -> bool {
+        if self.has_selection() {
+            return false;
+        }
         let cursor = self.state.cursor;
         if let Some(Node::Group {
             open: expected,
             ghost_open,
+            pending,
             body,
             ..
         }) = self.current_mut().nodes.get_mut(cursor.offset)
@@ -1072,16 +1270,19 @@ impl Editor {
             && *expected == open
         {
             *ghost_open = false;
-            self.state.cursor = Position {
+            *pending = None;
+            let target = Position {
                 row: body.id,
                 offset: 0,
             };
+            self.move_to(target, false);
             return true;
         }
         if let Some((parent, index)) = self.state.root.parent(cursor.row)
             && let Node::Group {
                 open: expected,
                 ghost_open,
+                pending,
                 body,
                 ..
             } = &mut self.state.root.find_mut(parent).expect("parent").nodes[index]
@@ -1089,7 +1290,8 @@ impl Editor {
             && *expected == open
         {
             *ghost_open = false;
-            let prefix: Vec<_> = body.nodes.drain(..cursor.offset).collect();
+            *pending = None;
+            let prefix = body.take_edit_range(0..cursor.offset);
             let body_id = body.id;
             self.state
                 .root
@@ -1097,23 +1299,25 @@ impl Editor {
                 .expect("parent")
                 .nodes
                 .splice(index..index, prefix);
-            self.state.cursor = Position {
-                row: body_id,
-                offset: 0,
-            };
+            self.move_to(
+                Position {
+                    row: body_id,
+                    offset: 0,
+                },
+                false,
+            );
             return true;
         }
         false
     }
     fn open_from_right(&mut self, close: char) {
-        let selected = self.take_selection();
+        let selected = self.take_selection(true);
         let ghost_open = selected.is_none();
         let contents = if let Some(selected) = selected {
             selected
         } else {
-            let at = self.state.cursor.offset;
-            self.state.cursor.offset = 0;
-            self.current_mut().nodes.drain(..at).collect()
+            let cursor = self.state.cursor;
+            self.take_range(cursor.row, 0..cursor.offset)
         };
         let body = self.new_row(contents);
         self.splice(vec![Node::Group {
@@ -1128,11 +1332,12 @@ impl Editor {
             close,
             closed: true,
             ghost_open,
+            pending: None,
             body,
         }]);
     }
     fn template(&mut self, template: Template) -> Result<(), Error> {
-        let selection = self.take_selection();
+        let selection = self.take_selection(!matches!(template, Template::Text(_)));
         let has_selection = selection.is_some();
         let selected = selection.unwrap_or_default();
         let mut trailing = vec![];
@@ -1170,6 +1375,7 @@ impl Editor {
                     body,
                     closed: true,
                     ghost_open,
+                    pending: ghost_open.then_some(PendingDelimiter::LogArgument(base.id)),
                 }];
                 (
                     Node::Script {
@@ -1270,13 +1476,12 @@ impl Editor {
                 let contents = if has_selection {
                     selected
                 } else {
-                    let end = self.state.cursor.offset;
-                    let mut start = end;
+                    let cursor = self.state.cursor;
+                    let mut start = cursor.offset;
                     while start > 0 && !self.current().nodes[start - 1].is_boundary() {
                         start -= 1;
                     }
-                    self.state.cursor.offset = start;
-                    self.current_mut().nodes.drain(start..end).collect()
+                    self.take_range(cursor.row, start..cursor.offset)
                 };
                 let numerator = self.new_row(contents);
                 let denominator = self.new_row(vec![]);
@@ -1294,12 +1499,11 @@ impl Editor {
                 )
             }
             Template::Square => {
-                let at = self.state.cursor.offset;
+                let cursor = self.state.cursor;
                 let contents = if has_selection {
                     selected
-                } else if at > 0 {
-                    self.state.cursor.offset -= 1;
-                    vec![self.current_mut().nodes.remove(at - 1)]
+                } else if let Some(start) = self.current().previous_operand_start(cursor.offset) {
+                    self.take_range(cursor.row, start..cursor.offset)
                 } else {
                     return Ok(());
                 };
@@ -1333,13 +1537,14 @@ impl Editor {
                         false,
                     );
                 }
-                let at = self.state.cursor.offset;
-                if at == 0 && !has_selection {
+                let cursor = self.state.cursor;
+                let operand = self.current().previous_operand_start(cursor.offset);
+                if operand.is_none() && !has_selection {
                     return Ok(());
                 }
-                if at > 0 {
+                if let Some(start) = operand {
                     let new = self.new_row(vec![]);
-                    let candidate = &mut self.current_mut().nodes[at - 1];
+                    let candidate = &mut self.current_mut().nodes[start];
                     if let Node::Script { sup, sub, .. } = candidate {
                         let row = if upper { sup } else { sub };
                         let active = row.get_or_insert(new);
@@ -1370,14 +1575,9 @@ impl Editor {
                         return Ok(());
                     }
                 }
-                let base_nodes = if at > 0 {
-                    vec![self.current_mut().nodes.remove(at - 1)]
-                } else {
-                    vec![]
-                };
-                if at > 0 {
-                    self.state.cursor.offset -= 1;
-                }
+                let base_nodes = operand
+                    .map(|start| self.take_range(cursor.row, start..cursor.offset))
+                    .unwrap_or_default();
                 let base = self.new_row(base_nodes);
                 let power = self.new_row(selected);
                 let target = power.id;
@@ -1425,7 +1625,10 @@ impl Editor {
                 let contents = if has_selection {
                     selected
                 } else {
-                    let at = self.state.cursor.offset;
+                    let at = self
+                        .current()
+                        .end_after_log_argument(self.state.cursor.offset);
+                    self.state.cursor.offset = at;
                     self.current_mut().nodes.split_off(at)
                 };
                 let body = self.new_row(contents);
@@ -1437,6 +1640,7 @@ impl Editor {
                         body,
                         closed: has_selection,
                         ghost_open: false,
+                        pending: None,
                     },
                     target,
                 )

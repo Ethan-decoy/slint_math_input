@@ -9,7 +9,7 @@ and exchange supported mathematics through LaTeX.
 
 ## Status
 
-**Source preview `0.1.0-preview.6`; not published to crates.io.** The editing core, shared
+**GitHub source preview `0.1.0-preview.7`.** The editing core, shared
 mathematical layout, reusable Slint surface, and native demonstration are
 implemented. `publish = false` remains while interaction and platform validation
 continues. The [support table](docs/support.md) records verification and differences.

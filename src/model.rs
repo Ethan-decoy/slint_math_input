@@ -1,6 +1,6 @@
 use crate::Error;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_DRAFT_BYTES: usize = 16 * 1024 * 1024;
@@ -143,6 +143,15 @@ pub(crate) struct Row {
     pub nodes: Vec<Node>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PendingDelimiter {
+    /// The template's unused argument, owned by the logarithm's name row.
+    LogArgument(u64),
+    /// A typed shortcut's opening parenthesis, owned by the radicand row.
+    RootCall(u64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Node {
@@ -193,6 +202,8 @@ pub(crate) enum Node {
         closed: bool,
         #[serde(default)]
         ghost_open: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<PendingDelimiter>,
         body: Row,
     },
     Large {
@@ -212,6 +223,22 @@ pub(crate) enum Node {
 impl Node {
     pub fn symbol(text: impl Into<String>) -> Self {
         Self::Symbol { text: text.into() }
+    }
+    fn log_owner(&self) -> Option<u64> {
+        match self {
+            Self::Script {
+                base, sub: Some(_), ..
+            } if matches!(base.nodes.as_slice(), [Self::Function { name }] if name == "log") => {
+                Some(base.id)
+            }
+            _ => None,
+        }
+    }
+    fn radicand(&self) -> Option<u64> {
+        match self {
+            Self::Root { body, .. } => Some(body.id),
+            _ => None,
+        }
     }
     pub fn children(&self) -> impl DoubleEndedIterator<Item = &Row> {
         // Fixed structures have at most three child rows. Matrices can be
@@ -336,6 +363,119 @@ impl Node {
     }
 }
 impl Row {
+    fn preceding_log(&self, index: usize) -> Option<u64> {
+        self.nodes.get(index.checked_sub(1)?)?.log_owner()
+    }
+
+    /// Include an owned placeholder when an edit carries away the operator to its left.
+    pub fn end_after_log_argument(&self, end: usize) -> usize {
+        if let Some(Node::Group {
+            pending: Some(PendingDelimiter::LogArgument(owner)),
+            ..
+        }) = self.nodes.get(end)
+            && self.preceding_log(end) == Some(*owner)
+        {
+            end + 1
+        } else {
+            end
+        }
+    }
+
+    /// A pending argument is part of its operator when capturing an operand.
+    pub fn start_before_log_argument(&self, start: usize) -> usize {
+        if self.end_after_log_argument(start) > start {
+            start - 1
+        } else {
+            start
+        }
+    }
+
+    /// An unused argument refers back to its operator when captured implicitly.
+    pub fn previous_operand_start(&self, end: usize) -> Option<usize> {
+        Some(self.start_before_log_argument(end.checked_sub(1)?))
+    }
+
+    pub fn take_edit_range(&mut self, mut range: Range<usize>) -> Vec<Node> {
+        if !range.is_empty() {
+            range.end = self.end_after_log_argument(range.end);
+        }
+        self.nodes.drain(range).collect()
+    }
+
+    pub fn has_pending_delimiters(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(
+                node,
+                Node::Group {
+                    pending: Some(_),
+                    ..
+                }
+            ) || node.children().any(Self::has_pending_delimiters)
+        })
+    }
+
+    /// Resolve pending delimiters after a content edit. The callback gives
+    /// the current atom offset and the removed placeholder's empty row.
+    pub fn reconcile_delimiters(&mut self, mut removed: impl FnMut(u64, usize, u64)) -> bool {
+        let mut has_pending = false;
+        let mut rows = vec![(self, false)];
+        while let Some((row, radicand)) = rows.pop() {
+            let row_id = row.id;
+            let sole_node = row.nodes.len() == 1;
+            let mut preceding_log = None;
+            let mut offset = 0;
+            row.nodes.retain_mut(|node| {
+                if let Node::Group {
+                    closed,
+                    ghost_open,
+                    pending,
+                    body,
+                    ..
+                } = node
+                {
+                    match *pending {
+                        Some(PendingDelimiter::LogArgument(owner))
+                            if *closed && *ghost_open && body.nodes.is_empty() =>
+                        {
+                            if preceding_log != Some(owner) {
+                                removed(row_id, offset, body.id);
+                                return false;
+                            }
+                        }
+                        Some(PendingDelimiter::LogArgument(_)) => {
+                            if *closed && !body.nodes.is_empty() {
+                                *ghost_open = false;
+                            }
+                            *pending = None;
+                        }
+                        Some(PendingDelimiter::RootCall(owner))
+                            if !radicand
+                                || owner != row_id
+                                || !sole_node
+                                || *closed
+                                || *ghost_open =>
+                        {
+                            *pending = None;
+                        }
+                        _ => {}
+                    }
+                    has_pending |= pending.is_some();
+                }
+                preceding_log = node.log_owner();
+                offset += 1;
+                true
+            });
+            for node in &mut row.nodes {
+                let radicand = node.radicand();
+                rows.extend(node.children_mut().into_iter().map(|child| {
+                    let is_radicand = radicand == Some(child.id);
+                    (child, is_radicand)
+                }));
+            }
+        }
+        has_pending
+    }
+
     pub(crate) fn centers_limits(&self) -> bool {
         matches!(self.nodes.as_slice(), [Node::Function {name}] if matches!(name.as_str(), "lim"|"limsup"|"liminf"|"sup"|"inf"|"max"|"min"))
             || matches!(
@@ -388,6 +528,7 @@ impl Row {
         fn visit(
             row: &Row,
             depth: usize,
+            radicand: bool,
             ids: &mut HashSet<u64>,
             count: &mut usize,
             bytes: &mut usize,
@@ -398,7 +539,7 @@ impl Row {
             if !ids.insert(row.id) {
                 return Err(Error::new("Duplicate draft row identifier"));
             }
-            for node in &row.nodes {
+            for (index, node) in row.nodes.iter().enumerate() {
                 *count += 1;
                 if *count > MAX_NODES {
                     return Err(Error::new("Expression node limit exceeded"));
@@ -421,6 +562,27 @@ impl Row {
                             return Err(Error::new("Control characters are not allowed in text"));
                         }
                         *bytes += text.len();
+                    }
+                    Node::Group {
+                        open: '(',
+                        close: ')',
+                        closed: true,
+                        ghost_open: true,
+                        pending: Some(PendingDelimiter::LogArgument(owner)),
+                        body,
+                    } if row.preceding_log(index) == Some(*owner) && body.nodes.is_empty() => {}
+                    Node::Group {
+                        open: '(',
+                        close: ')',
+                        closed: false,
+                        ghost_open: false,
+                        pending: Some(PendingDelimiter::RootCall(owner)),
+                        ..
+                    } if radicand && row.nodes.len() == 1 && row.id == *owner => {}
+                    Node::Group {
+                        pending: Some(_), ..
+                    } => {
+                        return Err(Error::new("Invalid pending delimiter owner"));
                     }
                     Node::Group { open, close, .. }
                         if !matches!(
@@ -469,13 +631,20 @@ impl Row {
                     return Err(Error::new("Expression size limit exceeded"));
                 }
                 for child in node.children() {
-                    visit(child, depth + 1, ids, count, bytes)?;
+                    visit(
+                        child,
+                        depth + 1,
+                        node.radicand() == Some(child.id),
+                        ids,
+                        count,
+                        bytes,
+                    )?;
                 }
             }
             Ok(())
         }
         let mut ids = HashSet::new();
-        visit(self, 0, &mut ids, &mut 0, &mut 0)?;
+        visit(self, 0, false, &mut ids, &mut 0, &mut 0)?;
         if next_id > 1_000_000_000 || ids.iter().any(|id| *id >= next_id) {
             return Err(Error::new("Invalid next row identifier"));
         }
