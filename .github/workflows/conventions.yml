@@ -19,7 +19,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: python -m unittest discover -s tools -p test_check_commits.py
+      - run: python -m unittest discover -s tools
       - name: Validate shared commit history
         if: github.event_name != 'pull_request'
         run: python tools/check_commits.py --all

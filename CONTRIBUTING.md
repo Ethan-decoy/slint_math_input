@@ -52,21 +52,25 @@ On Debian/Ubuntu, install `pkg-config`, `libfontconfig1-dev`, `libxkbcommon-dev`
 `libxkbcommon-x11-dev`, `libwayland-dev`, `libx11-dev`, `libxcb-shape0-dev` and
 `libxcb-xfixes0-dev` before building the desktop features.
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --no-default-features
-cargo test --locked --no-default-features --features slint-ui
-cargo test --locked --all-features
-cargo doc --locked --no-deps
-cargo package --locked
-python tools/generate_catalog.py --check
-```
+The check script requires Python 3.11+ and uses only the standard library.
+Building the Rust library itself does not require Python. Run from the project
+root, adding `--offline` when Cargo already has the dependencies cached.
+
+| Command | Coverage |
+| --- | --- |
+| `python tools/check_project.py quick` | Version consistency, generated catalog, formatting and core tests |
+| `python tools/check_project.py all` | Quick checks plus script tests, Git history in a checkout, strict Clippy and rustdoc, Slint without a desktop backend and all features |
+| `cargo package --locked` | Build and verify the source package from a clean checkout |
+
+The script sets `SLINT_FONT_PATH` to the bundled test font. When running
+Slint tests directly, set it to the absolute path of
+`tests/fixtures/noto_sans_cjk_test.otf`. Run the full checks before opening
+a pull request. Verify the package when changing its contents or dependencies.
 
 CI checks the current library on Linux, Windows, and macOS, and checks the
 declared minimum Rust version. Slint integration tests use an offscreen software
 window and actual input dispatch. Native input-method and assistive-technology
-checks remain separate; keep the support table accurate.
+checks remain separate. Keep the [support table](docs/support.md) accurate.
 
 Add behavior-focused tests with new functionality. Use a rustdoc example when an
 API becomes usable, and keep examples accurate about supported LaTeX. Add an

@@ -31,7 +31,6 @@ SMI 负责数学编辑、与编辑一致的显示和命中定位，以及内容�
 ```sh
 cargo run --locked --example demo
 cargo test --locked --no-default-features
-cargo check --locked --no-default-features --features slint-ui --lib
 ```
 
 演示默认显示数学键盘，可切换“123 / ABC / 函数”。“选择”配合方向键扩展选区，“退出”返回上一层结构；点击按键后可接着用实体键盘输入。
@@ -42,14 +41,7 @@ cargo check --locked --no-default-features --features slint-ui --lib
 
 “保存草稿”将草稿保存到 `local_artifacts/demo-draft.json`，再次启动时恢复。“LaTeX / 草稿”展开内容面板，可导入 LaTeX 或恢复粘贴的 JSON 草稿。
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
-cargo doc --locked --no-deps
-```
-
-贡献与验证方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+快速检查、完整验证、平台依赖及打包方式见[构建与检查](CONTRIBUTING.md#build-and-checks)。
 
 ## 许可证
 

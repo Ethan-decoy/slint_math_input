@@ -48,7 +48,6 @@ for desktop prerequisites. Disable default features to use the core independentl
 ```sh
 cargo run --locked --example demo
 cargo test --locked --no-default-features
-cargo check --locked --no-default-features --features slint-ui --lib
 ```
 
 The demo's **Save draft** button writes `local_artifacts/demo-draft.json`; startup
@@ -69,14 +68,8 @@ Start with [templates/default-window.slint](templates/default-window.slint) and
 `MathEditor` from `@math-input` in your own window. `MathInput` and `MathKeypad`
 remain separately available through the same entry point.
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
-cargo doc --locked --no-deps
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution and verification details.
+See [Build and checks](CONTRIBUTING.md#build-and-checks) for the quick and full
+verification commands, platform dependencies and packaging instructions.
 
 ## License
 
