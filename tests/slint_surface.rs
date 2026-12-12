@@ -113,7 +113,11 @@ fn slint_native_text_keys_restore_and_software_layout_work_together() {
     click_import();
     assert!(ui.get_status().contains("byte 9"), "{}", ui.get_status());
     assert!(!ui.get_editor_has_focus());
-    key(ui.window(), Key::End.into());
+    // End does not move the TextEdit caret on macOS. Reach the end of
+    // this single ASCII line using the same native input on all platforms.
+    for _ in invalid.chars() {
+        key(ui.window(), Key::RightArrow.into());
+    }
     key(ui.window(), "2}".into());
     assert_eq!(ui.get_latex_source().as_str(), r"\frac{1}{2}");
     click_import();

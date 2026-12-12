@@ -265,9 +265,10 @@ fn text_with_missing_glyphs_fits_before_the_end_caret() {
     for scale in [1.0, 2.0] {
         let image = editor.render(scale).unwrap();
         let end = image.layout.caret(editor.cursor()).unwrap().rect.x;
-        let rightmost_pixel = image
-            .pixels
-            .chunks_exact(4)
+        let (pixels, remainder) = image.pixels.as_chunks::<4>();
+        assert!(remainder.is_empty(), "incomplete RGBA pixel");
+        let rightmost_pixel = pixels
+            .iter()
             .enumerate()
             .filter(|(_, pixel)| pixel[3] > 0)
             .map(|(i, _)| i % image.pixel_width as usize)
