@@ -1,6 +1,6 @@
 use crate::{
     Editor, Error, Layout,
-    layout::{Draw, Rect, font, math_char},
+    layout::{Draw, Rect, font, glyphs_with_advances},
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -172,12 +172,8 @@ pub(crate) fn render(editor: &Editor, scale: f32) -> Result<Rendered, Error> {
                 italic,
             } => {
                 let mut x = *x;
-                for ch in text.chars() {
-                    let glyph = face
-                        .glyph_index(math_char(ch, *italic))
-                        .or_else(|| face.glyph_index(ch))
-                        .unwrap_or(ttf_parser::GlyphId(0));
-                    let factor = size / face.units_per_em() as f32;
+                let factor = size / face.units_per_em() as f32;
+                for (glyph, advance) in glyphs_with_advances(text, *size, *italic) {
                     let px = (x * scale * 8.0).round() as i32;
                     let py = (baseline * scale * 8.0).round() as i32;
                     let phase_x = px.rem_euclid(8) as u8;
@@ -201,10 +197,7 @@ pub(crate) fn render(editor: &Editor, scale: f32) -> Result<Rendered, Error> {
                         glyphs.clear();
                         cache_bytes = 0;
                     }
-                    x += face
-                        .glyph_hor_advance(glyph)
-                        .unwrap_or(face.units_per_em() / 2) as f32
-                        * factor;
+                    x += advance;
                 }
             }
             Draw::Line {

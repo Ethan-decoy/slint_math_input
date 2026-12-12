@@ -121,6 +121,26 @@ fn closing_through_a_nested_field_keeps_the_outer_tail_and_respects_inner_bounda
 }
 
 #[test]
+fn retyping_a_missing_left_bar_repairs_the_existing_group() {
+    for delimiter in ["|", "‖"] {
+        let mut editor = Editor::new();
+        insert(&mut editor, &format!("{delimiter}x{delimiter}"));
+        let original = editor.latex().unwrap();
+        action(&mut editor, Action::RootHome(false));
+        action(&mut editor, Action::Delete);
+        let incomplete = editor.draft().unwrap();
+        assert!(editor.latex().is_err());
+        insert(&mut editor, delimiter);
+        assert_eq!(editor.latex().unwrap(), original);
+        action(&mut editor, Action::Undo);
+        assert_eq!(editor.draft().unwrap(), incomplete);
+        action(&mut editor, Action::Redo);
+        insert(&mut editor, "y");
+        assert_eq!(editor.latex().unwrap(), original.replace('x', "yx"));
+    }
+}
+
+#[test]
 fn symmetric_delimiters_wrap_selection_even_inside_a_matching_group() {
     for (delimiter, template) in [("|", Template::Absolute), ("‖", Template::Norm)] {
         let mut editor = Editor::new();
@@ -194,6 +214,72 @@ fn matrix_navigation_visits_adjacent_cells_and_preserves_columns() {
         editor.latex().unwrap(),
         r"\begin{bmatrix}1&2y\\3&4x\end{bmatrix}"
     );
+}
+
+#[test]
+fn shrinking_a_matrix_moves_a_removed_cell_to_the_nearest_remaining_cell() {
+    for (moves, row_delta, column_delta, expected) in [
+        (2, 0, -1, r"\begin{bmatrix}&x\\&\\&\end{bmatrix}"),
+        (6, -1, 0, r"\begin{bmatrix}&&\\x&&\end{bmatrix}"),
+    ] {
+        let mut editor = Editor::new();
+        action(
+            &mut editor,
+            Action::Template(Template::Matrix {
+                rows: 3,
+                columns: 3,
+            }),
+        );
+        for _ in 0..moves {
+            action(&mut editor, Action::Move(Direction::Right, false));
+        }
+        let before = editor.draft().unwrap();
+        action(
+            &mut editor,
+            Action::ResizeMatrix {
+                row_delta,
+                column_delta,
+            },
+        );
+        action(&mut editor, Action::Undo);
+        assert_eq!(editor.draft().unwrap(), before);
+        action(&mut editor, Action::Redo);
+        insert(&mut editor, "x");
+        assert_eq!(editor.latex_preview(), expected);
+    }
+}
+
+#[test]
+fn deletion_after_retracting_a_selection_never_selects_a_neighbor() {
+    for (source, offset, deletion, expected) in [
+        ("abc", 3, Action::Backspace, "abz"),
+        ("abc", 2, Action::Backspace, "azc"),
+        (r"\frac{1}{2}", 1, Action::Backspace, r"\frac{1}{2z}"),
+        (r"\frac{1}{2}", 0, Action::Delete, r"\frac{z1}{2}"),
+    ] {
+        let mut editor = Editor::new();
+        editor.import_latex(source).unwrap();
+        let at = slint_math_input::Position {
+            offset,
+            ..editor.cursor()
+        };
+        editor.set_position(at, false).unwrap();
+        let (away, back) = if offset == 0 {
+            (Direction::Right, Direction::Left)
+        } else {
+            (Direction::Left, Direction::Right)
+        };
+        action(&mut editor, Action::Move(away, true));
+        action(&mut editor, Action::Move(back, true));
+        assert!(!editor.has_selection());
+        action(&mut editor, deletion);
+        assert!(!editor.has_selection());
+        let before = editor.draft().unwrap();
+        insert(&mut editor, "z");
+        assert_eq!(editor.latex().unwrap(), expected);
+        action(&mut editor, Action::Undo);
+        assert_eq!(editor.draft().unwrap(), before);
+    }
 }
 
 #[test]

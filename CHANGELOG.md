@@ -6,6 +6,47 @@ All notable user-facing changes are recorded here, following
 
 ## [Unreleased]
 
+## [0.1.0-preview.8] - 2026-12-12
+
+### Fixed
+
+- Backspace and Delete keep a retracted selection collapsed, including when
+  entering a fraction. Retyping a missing left bar repairs absolute values and norms.
+- Longer shortcuts such as `epsilon`, `subseteq` and `binomialdist` can replace
+  earlier expansions. Explicit command boundaries survive extension and undo.
+- Re-entering scripts and inserting unbounded operators no longer spend unused
+  draft row identifiers. All bounded integral templates start with blank bounds.
+- LaTeX export separates limit modifiers from following variables. Unsupported
+  escapes in text and names return an error and leave the selection untouched.
+- Dragging in a scrolled formula keeps the pointer aligned with the content.
+  Root degrees and missing glyphs now have room for their actual widths.
+- The demo keeps failed LaTeX imports editable in the source field.
+- Shrinking a matrix keeps the caret in the nearest surviving cell. Pasting
+  only ASCII whitespace preserves unfinished groups and selections.
+- Tall side scripts and integral bounds stay separate and fit inside the image.
+- Edited operator bases with explicit limit placement, spacing characters and
+  expressions at the node limit survive LaTeX exchange. Missing arguments
+  can no longer consume matrix separators or closing delimiters.
+- Batch typing checks intermediate nesting and rolls back on failure.
+  Valid long draft filenames no longer make the temporary filename too long.
+- Holding Cut or Return no longer overwrites the clipboard or submits twice.
+  Keyboard focus stays visible in the catalog. The native input now follows
+  the formula's effective font size.
+
+### Changed
+
+- Keypad buttons activate on Space release and cancel on losing focus.
+  Hosts with custom Meta shortcuts can capture them outside the editor.
+- Spoken summaries distinguish operator bounds and annotations from the
+  expression following them. Cursor movement, nested paste, draft serialization
+  and symbol lookup do less work on long formulas.
+
+The Rust API and draft formats are unchanged. When exchanging LaTeX between
+versions, upgrade readers before sending edited operator bases that use
+`\mathop{…}\limits` or `\mathop{…}\nolimits`. Hosts using the default window
+template can call its `sync-latex` function after a successful import to update
+the canonical source and return focus to the formula.
+
 ## [0.1.0-preview.7] - 2026-11-30
 
 ### Added
@@ -137,7 +178,8 @@ The public Rust interfaces and version-1 draft format remain compatible.
 This is a GitHub source preview, not a crates.io publication. See the
 [support table](docs/support.md) for verified behavior and remaining native checks.
 
-[Unreleased]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.7...HEAD
+[Unreleased]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.8...HEAD
+[0.1.0-preview.8]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.7...v0.1.0-preview.8
 [0.1.0-preview.7]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.6...v0.1.0-preview.7
 [0.1.0-preview.6]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.5...v0.1.0-preview.6
 [0.1.0-preview.5]: https://github.com/Ethan-decoy/slint_math_input/compare/v0.1.0-preview.4...v0.1.0-preview.5

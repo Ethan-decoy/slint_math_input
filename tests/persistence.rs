@@ -1,5 +1,5 @@
 //! Draft persistence and transaction boundaries.
-use slint_math_input::{Action, Direction, Editor};
+use slint_math_input::{Action, Direction, Editor, Template};
 
 #[test]
 fn disk_round_trip_and_atomic_replacement_preserve_a_half_finished_expression() {
@@ -20,6 +20,22 @@ fn disk_round_trip_and_atomic_replacement_preserve_a_half_finished_expression() 
     );
     std::fs::remove_file(&path).unwrap();
 }
+#[test]
+fn saving_to_a_long_valid_filename_keeps_the_draft_replaceable() {
+    let directory =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("local_artifacts/test_runs");
+    std::fs::create_dir_all(&directory).unwrap();
+    let name = format!("{}-{}.json", "draft".repeat(46), std::process::id());
+    let path = directory.join(name);
+    let mut editor = Editor::new();
+    editor.save_draft_to(&path).unwrap();
+    editor.apply(Action::Insert("x/".into())).unwrap();
+    editor.save_draft_to(&path).unwrap();
+    let loaded = Editor::load_draft_from(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(loaded.draft().unwrap(), editor.draft().unwrap());
+}
+
 #[test]
 fn draft_restore_is_undoable_and_invalid_restore_is_atomic() {
     let mut source = Editor::new();
@@ -65,6 +81,56 @@ fn reimporting_the_same_latex_restores_the_previous_selection_on_undo() {
     assert!(!editor.has_selection());
     editor.apply(Action::Undo).unwrap();
     assert_eq!(editor.draft().unwrap(), selected);
+}
+
+#[test]
+fn script_and_operator_templates_only_allocate_rows_that_are_inserted() {
+    for (source, template, new_rows, expected) in [
+        ("x", Template::Power, 2, "x^{}"),
+        ("x_1", Template::Power, 1, "x_{1}^{}"),
+        ("x^2", Template::Power, 0, "x^{2}"),
+        (r"\sum_1", Template::Subscript, 0, r"\sum_{1}"),
+        (
+            "",
+            Template::LargeOperator {
+                symbol: '∫',
+                bounded: false,
+            },
+            0,
+            r"\int",
+        ),
+    ] {
+        let mut editor = Editor::new();
+        editor.import_latex(source).unwrap();
+        let mut draft: serde_json::Value = serde_json::from_str(&editor.draft().unwrap()).unwrap();
+        draft["state"]["next_id"] = (1_000_000_000u64 - new_rows).into();
+        let mut restored = Editor::from_draft(&draft.to_string()).unwrap();
+        restored.apply(Action::Template(template)).unwrap();
+        assert_eq!(restored.latex_preview(), expected);
+        assert!(Editor::from_draft(&restored.draft().unwrap()).is_ok());
+    }
+}
+
+#[test]
+fn extended_commands_release_their_temporary_template_rows() {
+    for (word, budget, expected) in [
+        ("limsup", 2, r"\limsup_{}"),
+        ("liminf", 2, r"\liminf_{}"),
+        ("loggamma", 0, r"\operatorname{loggamma}"),
+        ("binomialdist", 0, r"\operatorname{binomialdist}"),
+    ] {
+        let mut draft: serde_json::Value =
+            serde_json::from_str(&Editor::new().draft().unwrap()).unwrap();
+        draft["state"]["next_id"] = (1_000_000_000u64 - budget).into();
+        let mut editor = Editor::from_draft(&draft.to_string()).unwrap();
+        editor.structured_typing = true;
+        editor.apply(Action::Insert(word.into())).unwrap();
+        assert_eq!(editor.latex_preview(), expected);
+        editor.apply(Action::Undo).unwrap();
+        assert_eq!(editor.latex_preview(), "");
+        editor.apply(Action::Redo).unwrap();
+        assert_eq!(editor.latex_preview(), expected);
+    }
 }
 
 #[test]
@@ -148,6 +214,33 @@ fn spoken_summary_distinguishes_nested_slots() {
     let spoken = editor.spoken_text();
     assert!(spoken.contains("superscript"));
     assert!(spoken.contains("denominator blank"));
+}
+
+#[test]
+fn spoken_summary_marks_where_bounds_and_annotations_end() {
+    let summarize = |source| {
+        let mut editor = Editor::new();
+        editor.import_latex(source).unwrap();
+        editor
+            .spoken_text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (outside, inside) in [
+        (r"\int_{0}^{1}x", r"\int_{0}^{1x}"),
+        (r"\sum^{n}x", r"\sum^{nx}"),
+        (r"\overset{a}{x}b", r"\overset{ab}{x}"),
+        (r"\underset{n}{y}k", r"\underset{nk}{y}"),
+    ] {
+        assert_ne!(
+            summarize(outside),
+            summarize(inside),
+            "{outside} vs {inside}"
+        );
+    }
+    assert!(summarize(r"\int_{}^1").contains("lower bound blank"));
+    assert!(!summarize(r"\int^1").contains("lower bound blank"));
 }
 
 #[test]

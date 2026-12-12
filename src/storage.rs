@@ -1,29 +1,41 @@
 use crate::{Error, model::MAX_DRAFT_BYTES};
 use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Write},
-    path::Path,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
+
+// A valid destination may already be at the filesystem's filename limit.
+// Reserve a short sibling atomically, even for simultaneous saves.
+fn create_sibling(parent: &Path, target: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(".smi-{}-{id}.tmp", std::process::id()));
+        if temporary.file_name() == target.file_name() {
+            continue;
+        }
+        match File::create_new(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn save(path: &Path, source: &str) -> Result<(), Error> {
+    if path.file_name().is_none() {
+        return Err(Error::new("Draft path must name a file"));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| Error::new(format!("Draft directory: {e}")))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| Error::new("Draft path must name a file"))?
-        .to_string_lossy();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| Error::new(e.to_string()))?
-        .as_nanos();
-    let temporary = parent.join(format!(".{name}.{}.{nonce}.tmp", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+    let save_error = |e| Error::new(format!("Draft save: {e}"));
+    let (temporary, mut file) = create_sibling(parent, path).map_err(save_error)?;
+    let result = (|| -> io::Result<()> {
         file.write_all(source.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -32,10 +44,11 @@ pub(crate) fn save(path: &Path, source: &str) -> Result<(), Error> {
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    result.map_err(|e| Error::new(format!("Draft save: {e}")))
+    result.map_err(save_error)
 }
+
 pub(crate) fn load(path: &Path) -> Result<String, Error> {
-    let file = fs::File::open(path).map_err(|e| Error::new(format!("Draft open: {e}")))?;
+    let file = File::open(path).map_err(|e| Error::new(format!("Draft open: {e}")))?;
     if file
         .metadata()
         .map_err(|e| Error::new(e.to_string()))?

@@ -21,8 +21,25 @@ export component MathInput inherits Rectangle {
     callback focus-changed(bool);
     forward-focus: native-input;
     private property <bool> cursor-visible: true;
-    private property <float> scroll-x: max(0, view.caret-x - (self.width / 1px - 42));
-    private property <float> scroll-y: max(0, view.caret-y + view.caret-height - (self.height / 1px - 24));
+    // Keep a visible caret in place. Moving the image on every pointer event
+    // would change the document coordinates of the next event in a drag.
+    private property <bool> hold-viewport;
+    pure function visible-offset(previous: float, viewport: float, content: float,
+                                 start: float, span: float) -> float {
+        let limit = max(0, content - viewport);
+        if hold-viewport { return clamp(previous, 0, limit); }
+        // Leave a 12px margin when possible, centering an oversized caret.
+        let center = start + (span - viewport) / 2;
+        let slack = max(0, (viewport - span) / 2 - 12);
+        return clamp(clamp(previous, center - slack, center + slack), 0, limit);
+    }
+    private property <float> previous-x;
+    private property <float> previous-y;
+    // Reserve the left inset and room for the native input at the right edge.
+    private property <float> scroll-x: visible-offset(previous-x, self.width / 1px - 30, view.content-width, view.caret-x, 0);
+    private property <float> scroll-y: visible-offset(previous-y, self.height / 1px, view.content-height, view.caret-y, view.caret-height);
+    changed scroll-x => { previous-x = scroll-x; }
+    changed scroll-y => { previous-y = scroll-y; }
     private property <length> image-y: max(0px, (self.height - view.content-height * 1px) / 2) - scroll-y * 1px;
     min-width: 120px;
     min-height: 80px;
@@ -39,7 +56,8 @@ export component MathInput inherits Rectangle {
         width: root.view.content-width * 1px;
         height: root.view.content-height * 1px;
         source: root.view.image;
-        image-fit: contain;
+        // Round-off in the raster height must not rescale a long formula's width.
+        image-fit: fill;
     }
     if native-input.has-focus && root.cursor-visible: Rectangle {
         x: 12px + (root.view.caret-x - root.scroll-x) * 1px;
@@ -66,25 +84,47 @@ export component MathInput inherits Rectangle {
         changed has-focus => { root.focus-changed(self.has-focus); root.cursor-visible = true; }
         key-pressed(event) => {
             root.cursor-visible = true;
+            // Slint maps Command on macOS to control already. Meta is a
+            // separate modifier and must not edit the formula as text.
+            if event.modifiers.meta { return accept; }
             if event.text == Key.Return {
-                root.submitted();
+                if !event.repeat { root.submitted(); }
                 return accept;
             }
-            if root.command(event.text, event.modifiers.control || event.modifiers.meta, event.modifiers.shift, event.modifiers.alt) { return accept; }
+            // Repeating Cut after removing a selection would overwrite the
+            // clipboard with the remainder of the formula.
+            if event.repeat && event.modifiers.control && !event.modifiers.alt && event.text.to-lowercase() == "x" { return accept; }
+            if root.command(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) { return accept; }
+            // Native TextInput also recognizes Ctrl+Alt shortcuts. Keep its
+            // empty commit buffer out of clipboard and history operations.
+            if event.modifiers.control {
+                let key = event.text.to-lowercase();
+                if key == "c" || key == "x" || key == "v" || key == "z" || key == "y" { return accept; }
+            }
             return reject;
         }
     }
     TouchArea {
         mouse-cursor: text;
+        function place(extend: bool) {
+            // A host can supply a new view and dispatch input before the
+            // next event-loop tick delivers the scroll change callbacks.
+            root.previous-x = root.scroll-x;
+            root.previous-y = root.scroll-y;
+            root.hold-viewport = self.mouse-x >= 0px && self.mouse-x <= self.width
+                && self.mouse-y >= 0px && self.mouse-y <= self.height;
+            root.seek((self.mouse-x - 12px) / 1px + root.scroll-x, (self.mouse-y - root.image-y) / 1px, extend);
+        }
         pointer-event(event) => {
+            if !self.pressed { root.hold-viewport = false; }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                root.seek((self.mouse-x - 12px) / 1px + root.scroll-x, (self.mouse-y - root.image-y) / 1px, event.modifiers.shift);
+                self.place(event.modifiers.shift);
                 native-input.focus();
                 root.cursor-visible = true;
             }
         }
         moved => {
-            if self.pressed { root.seek((self.mouse-x - 12px) / 1px + root.scroll-x, (self.mouse-y - root.image-y) / 1px, true); }
+            if self.pressed { self.place(true); }
         }
     }
     Timer { interval: 500ms; running: native-input.has-focus; triggered => { root.cursor-visible = !root.cursor-visible; } }

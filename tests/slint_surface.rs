@@ -3,7 +3,7 @@
 use slint::{
     ComponentHandle, Rgb8Pixel, SharedPixelBuffer,
     platform::{
-        Key, Platform, WindowAdapter, WindowEvent,
+        Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
     },
 };
@@ -77,6 +77,60 @@ fn slint_native_text_keys_restore_and_software_layout_work_together() {
     ui.set_details_visible(true);
     slint::platform::update_timers_and_animations();
     assert_eq!(ui.get_draft_source(), stored_draft);
+
+    // An import error keeps both the previous formula and the editable source.
+    let previous = ui.get_latex_source();
+    let invalid = r"\frac{1}{";
+    ui.set_latex_source(invalid.into());
+    ui.invoke_import_latex(ui.get_latex_source());
+    assert!(ui.get_status().contains("byte 9"));
+    assert_eq!(ui.get_latex_source().as_str(), invalid);
+    ui.invoke_submitted();
+    assert_eq!(ui.get_status(), format!("Submit intent: {previous}"));
+    ui.invoke_zoom(36);
+    key(ui.window(), Key::Home.into());
+    assert_eq!(ui.get_latex_source().as_str(), invalid);
+
+    // Fit the details panel in the viewport and use the actual import button.
+    ui.set_keypad_expanded(false);
+    slint::platform::update_timers_and_animations();
+    ui.window().request_redraw();
+    adapter.draw_if_needed(|renderer| {
+        renderer.render(buffer.make_mut_slice(), 1080);
+    });
+    let click_import = || {
+        let position = slint::LogicalPosition::new(200.0, 726.0);
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        slint::platform::update_timers_and_animations();
+    };
+    click_import();
+    assert!(ui.get_status().contains("byte 9"), "{}", ui.get_status());
+    assert!(!ui.get_editor_has_focus());
+    key(ui.window(), Key::End.into());
+    key(ui.window(), "2}".into());
+    assert_eq!(ui.get_latex_source().as_str(), r"\frac{1}{2}");
+    click_import();
+    assert!(ui.get_editor_has_focus());
+    ui.set_keypad_expanded(true);
+
+    // A successful import refreshes the canonical source even for an equivalent formula.
+    ui.set_latex_source(r"\dfrac{1}{2}".into());
+    ui.invoke_import_latex(ui.get_latex_source());
+    assert_eq!(ui.get_latex_source().as_str(), r"\frac{1}{2}");
+    ui.set_latex_source(invalid.into());
+    ui.invoke_import_latex(ui.get_latex_source());
+    key(ui.window(), "+x".into());
+    assert_eq!(ui.get_latex_source().as_str(), r"\frac{1}{2}+x");
+    ui.invoke_zoom(32);
+    ui.invoke_import_latex(previous);
+
     ui.set_details_visible(false);
     ui.set_keypad_page(2);
     ui.set_keypad_category(8);

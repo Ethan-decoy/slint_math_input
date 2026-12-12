@@ -12,6 +12,15 @@ export component MathInputWindow inherits Window {
     init => { Palette.color-scheme = ColorScheme.light; }
     in-out property <MathView> view;
     in-out property <string> latex-source;
+    private property <string> displayed-latex;
+    // Keep the inspector's pending edits across cursor, selection and zoom changes.
+    public function sync-latex(source: string, imported: bool) {
+        if imported || source != displayed-latex {
+            displayed-latex = source;
+            latex-source = source;
+        }
+        if imported { math.focus(); }
+    }
     in-out property <string> draft-source;
     in-out property <string> status;
     in-out property <bool> details-visible: false;
@@ -80,8 +89,15 @@ export component MathInputWindow inherits Window {
                     VerticalBox {
                         padding: 0px;
                         Text { text: "LaTeX"; color: #526572; font-size: 12px; font-weight: 600; }
-                        TextEdit { text <=> root.latex-source; font-family: "Consolas"; font-size: 14px; min-height: 100px; }
-                        Button { text: "导入 LaTeX"; clicked => { root.import-latex(root.latex-source); math.focus(); } }
+                        source-editor := TextEdit { text <=> root.latex-source; font-family: "Consolas"; font-size: 14px; min-height: 100px; }
+                        Button {
+                            text: "导入 LaTeX";
+                            clicked => {
+                                // Keep typing in the source until sync-latex confirms success.
+                                source-editor.focus();
+                                root.import-latex(root.latex-source);
+                            }
+                        }
                     }
                     VerticalBox {
                         padding: 0px;

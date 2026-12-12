@@ -4,11 +4,20 @@ use crate::{
 };
 
 pub(crate) const FONT_DATA: &[u8] = include_bytes!("../assets/STIXTwoMath-Regular.ttf");
+
+pub(crate) fn effective_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() {
+        font_size.clamp(12.0, 144.0)
+    } else {
+        32.0
+    }
+}
+
 pub(crate) fn font() -> &'static ttf_parser::Face<'static> {
     static FONT: std::sync::OnceLock<ttf_parser::Face<'static>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| ttf_parser::Face::parse(FONT_DATA, 0).expect("bundled STIX Two Math font"))
 }
-pub(crate) fn math_char(c: char, italic: bool) -> char {
+fn math_char(c: char, italic: bool) -> char {
     if italic && c.is_ascii_lowercase() {
         if c == 'h' {
             'ℎ'
@@ -21,17 +30,28 @@ pub(crate) fn math_char(c: char, italic: bool) -> char {
         c
     }
 }
-pub(crate) fn text_width(text: &str, size: f32, italic: bool) -> f32 {
+// Layout and rasterization must advance by the same amount, even for .notdef.
+pub(crate) fn glyphs_with_advances(
+    text: &str,
+    size: f32,
+    italic: bool,
+) -> impl Iterator<Item = (ttf_parser::GlyphId, f32)> {
     let face = font();
-    text.chars()
-        .map(|c| {
-            face.glyph_index(math_char(c, italic))
-                .or_else(|| face.glyph_index(c))
-                .and_then(|id| face.glyph_hor_advance(id))
-                .unwrap_or(face.units_per_em() / 2) as f32
-                / face.units_per_em() as f32
-                * size
-        })
+    let factor = size / face.units_per_em() as f32;
+    text.chars().map(move |ch| {
+        let glyph = face
+            .glyph_index(math_char(ch, italic))
+            .or_else(|| face.glyph_index(ch))
+            .unwrap_or(ttf_parser::GlyphId(0));
+        let advance = face
+            .glyph_hor_advance(glyph)
+            .unwrap_or(face.units_per_em() / 2);
+        (glyph, f32::from(advance) * factor)
+    })
+}
+fn text_width(text: &str, size: f32, italic: bool) -> f32 {
+    glyphs_with_advances(text, size, italic)
+        .map(|(_, advance)| advance)
         .sum()
 }
 
@@ -136,16 +156,19 @@ struct BoxLayout {
     spans: Vec<Span>,
 }
 impl BoxLayout {
-    fn place(&mut self, mut child: Self, x: f32, y: f32) {
-        for draw in &mut child.draws {
+    fn shift(&mut self, x: f32, y: f32) {
+        for draw in &mut self.draws {
             draw.shift(x, y);
         }
-        for caret in &mut child.carets {
+        for caret in &mut self.carets {
             caret.rect = caret.rect.shifted(x, y);
         }
-        for span in &mut child.spans {
+        for span in &mut self.spans {
             span.rect = span.rect.shifted(x, y);
         }
+    }
+    fn place(&mut self, mut child: Self, x: f32, y: f32) {
+        child.shift(x, y);
         self.draws.extend(child.draws);
         self.carets.extend(child.carets);
         self.spans.extend(child.spans);
@@ -165,23 +188,18 @@ pub struct Layout {
 }
 impl Layout {
     pub(crate) fn build(root: &Row, font_size: f32) -> Self {
-        let size = if font_size.is_finite() {
-            font_size.clamp(12.0, 144.0)
-        } else {
-            32.0
-        };
-        let mut outer = BoxLayout::default();
-        let child = row_layout(root, size, 0);
+        let size = effective_font_size(font_size);
+        let mut child = row_layout(root, size, 0);
         let width = child.width + 24.0;
         let height = (child.ascent + child.descent + 24.0).max(size + 28.0);
         let baseline = child.ascent + (height - child.ascent - child.descent) / 2.0;
-        outer.place(child, 12.0, baseline);
+        child.shift(12.0, baseline);
         Self {
             width,
             height,
-            carets: outer.carets,
-            draws: outer.draws,
-            spans: outer.spans,
+            carets: child.carets,
+            draws: child.draws,
+            spans: child.spans,
         }
     }
     /// Find the insertion bar for a validated document position.
@@ -209,24 +227,22 @@ impl Layout {
     }
     /// Selection rectangles for a range within one row.
     pub fn range_rects(&self, row: u64, start: usize, end: usize) -> Vec<Rect> {
-        let spans: Vec<_> = self
+        let mut spans = self
             .spans
             .iter()
             .filter(|s| s.row == row && s.index >= start && s.index < end)
-            .collect();
-        if spans.is_empty() {
+            .map(|span| span.rect);
+        let Some(first) = spans.next() else {
             return vec![];
+        };
+        let (mut left, mut top) = (first.x, first.y);
+        let (mut right, mut bottom) = (left + first.width, top + first.height);
+        for rect in spans {
+            left = left.min(rect.x);
+            top = top.min(rect.y);
+            right = right.max(rect.x + rect.width);
+            bottom = bottom.max(rect.y + rect.height);
         }
-        let left = spans.iter().map(|s| s.rect.x).fold(f32::INFINITY, f32::min);
-        let top = spans.iter().map(|s| s.rect.y).fold(f32::INFINITY, f32::min);
-        let right = spans
-            .iter()
-            .map(|s| s.rect.x + s.rect.width)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let bottom = spans
-            .iter()
-            .map(|s| s.rect.y + s.rect.height)
-            .fold(f32::NEG_INFINITY, f32::max);
         vec![Rect {
             x: left,
             y: top - 2.0,
@@ -289,6 +305,9 @@ fn row_layout(row: &Row, size: f32, depth: usize) -> BoxLayout {
     let mut result = BoxLayout {
         ascent: size * 0.78,
         descent: size * 0.22,
+        draws: Vec::with_capacity(row.nodes.len().max(1)),
+        carets: Vec::with_capacity(row.nodes.len() + 1),
+        spans: Vec::with_capacity(row.nodes.len()),
         ..BoxLayout::default()
     };
     if row.nodes.is_empty() {
@@ -396,6 +415,18 @@ fn leaf(text: &str, size: f32, italic: bool) -> BoxLayout {
         ..BoxLayout::default()
     }
 }
+// Leave space on both sides of the mathematical axis. Ordinary scripts
+// keep their preferred baseline, but tall fields grow away from each other.
+fn side_script_y(field: &BoxLayout, size: f32, preferred: f32) -> f32 {
+    let axis = -size * 0.22;
+    let gap = (size * 0.1).max(2.25);
+    if preferred < axis {
+        preferred.min(axis - gap - field.descent)
+    } else {
+        preferred.max(axis + gap + field.ascent)
+    }
+}
+
 fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
     let mut result = BoxLayout::default();
     let small = (size * 0.68).max(10.0);
@@ -445,15 +476,7 @@ fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
                 });
             } else {
                 let bracket = size * 0.24;
-                for draw in &mut result.draws {
-                    draw.shift(bracket, 0.0);
-                }
-                for caret in &mut result.carets {
-                    caret.rect.x += bracket;
-                }
-                for span in &mut result.spans {
-                    span.rect.x += bracket;
-                }
+                result.shift(bracket, 0.0);
                 result.width += bracket * 2.0;
                 for (ch, x) in [('(', 0.0), (')', result.width - bracket)] {
                     result.draws.push(Draw::Delimiter {
@@ -495,7 +518,7 @@ fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
             }
             if let Some(sub) = sub {
                 let s = row_layout(sub, small, depth);
-                let y = size * 0.22 + s.ascent * 0.55;
+                let y = side_script_y(&s, size, size * 0.22 + s.ascent * 0.55);
                 result.width = result.width.max(x + s.width);
                 result.descent = result.descent.max(y + s.descent);
                 result.place(s, x, y);
@@ -590,36 +613,33 @@ fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
         }
         Node::Root { index, body } => {
             let body = row_layout(body, size, depth);
-            let degree_width = index
-                .as_ref()
-                .map(|r| row_layout(r, small, depth).width * 0.6)
-                .unwrap_or(0.0);
+            let degree = index.as_ref().map(|row| row_layout(row, small, depth));
             let sign = size * 0.55;
-            let x = degree_width + sign;
+            // Only the hook can tuck under the degree. Reserve the rest of its
+            // width even for a long expression or another indexed root.
+            let sign_x = degree
+                .as_ref()
+                .map_or(0.0, |d| (d.width - sign * 0.26).max(0.0));
+            let x = sign_x + sign;
             let top = -body.ascent - size * 0.12;
             result.width = x + body.width + size * 0.12;
             result.ascent = -top + size * 0.08;
             result.descent = body.descent;
             for (x1, y1, x2, y2) in [
+                (sign_x, -size * 0.15, sign_x + sign * 0.22, -size * 0.25),
                 (
-                    degree_width,
-                    -size * 0.15,
-                    degree_width + sign * 0.22,
+                    sign_x + sign * 0.22,
                     -size * 0.25,
-                ),
-                (
-                    degree_width + sign * 0.22,
-                    -size * 0.25,
-                    degree_width + sign * 0.42,
+                    sign_x + sign * 0.42,
                     body.descent * 0.5,
                 ),
                 (
-                    degree_width + sign * 0.42,
+                    sign_x + sign * 0.42,
                     body.descent * 0.5,
-                    degree_width + sign * 0.8,
+                    sign_x + sign * 0.8,
                     top,
                 ),
-                (degree_width + sign * 0.8, top, result.width, top),
+                (sign_x + sign * 0.8, top, result.width, top),
             ] {
                 result.draws.push(Draw::Line {
                     x1,
@@ -629,9 +649,8 @@ fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
                     width: (size * 0.045).max(1.0),
                 });
             }
-            if let Some(index) = index {
-                let degree = row_layout(index, small, depth);
-                let y = -size * 0.5;
+            if let Some(degree) = degree {
+                let y = -size * 0.35 - degree.descent;
                 result.ascent = result.ascent.max(degree.ascent - y);
                 result.place(degree, 0.0, y);
             }
@@ -682,7 +701,7 @@ fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
             let low = lower.as_ref().map(|r| row_layout(r, small, depth));
             let high = upper.as_ref().map(|r| row_layout(r, small, depth));
             let integral = *placement == LimitPlacement::Side
-                || (*placement == LimitPlacement::Automatic && "∫∮∬∭".contains(*symbol));
+                || (*placement == LimitPlacement::Automatic && crate::model::is_integral(*symbol));
             let bound_width = low
                 .as_ref()
                 .map_or(0.0, |b| b.width)
@@ -702,7 +721,7 @@ fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
             let right = op.width;
             if let Some(low) = low {
                 let y = if integral {
-                    size * 0.6
+                    side_script_y(&low, size, size * 0.6)
                 } else {
                     op.descent + low.ascent + size * 0.06
                 };
@@ -716,7 +735,7 @@ fn node_layout(node: &Node, size: f32, depth: usize) -> BoxLayout {
             }
             if let Some(high) = high {
                 let y = if integral {
-                    -size * 0.85
+                    side_script_y(&high, size, -size * 0.85)
                 } else {
                     -op.ascent - high.descent - size * 0.08
                 };

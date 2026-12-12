@@ -49,7 +49,7 @@ pub struct ViewData {
     pub latex: String,
     /// Structural spoken summary, separate from source syntax.
     pub spoken: String,
-    /// Font size in logical pixels.
+    /// Effective font size in logical pixels, matching the formula layout.
     pub font_size: f32,
 }
 /// Host-independent keyboard, clipboard, and rendered-view adapter.
@@ -91,11 +91,12 @@ impl MathInputController {
     /// Render the current view at the requested device pixel density.
     pub fn view(&self, density: f32) -> Result<ViewData, Error> {
         let selection = self.editor.selection_range();
+        let font_size = crate::layout::effective_font_size(self.editor.font_size);
         let mut cache = self.cache.borrow_mut();
         if !cache.as_ref().is_some_and(|c| {
             c.root == self.editor.state.root
                 && c.selection == selection
-                && c.font == self.editor.font_size.to_bits()
+                && c.font == font_size.to_bits()
                 && c.density == density.to_bits()
         }) {
             let rendered = self.editor.render(density)?;
@@ -107,7 +108,7 @@ impl MathInputController {
             *cache = Some(ViewCache {
                 root: self.editor.state.root.clone(),
                 selection,
-                font: self.editor.font_size.to_bits(),
+                font: font_size.to_bits(),
                 density: density.to_bits(),
                 layout: rendered.layout,
                 image: slint::Image::from_rgba8_premultiplied(buffer),
@@ -126,7 +127,7 @@ impl MathInputController {
             caret,
             latex: self.editor.latex_preview(),
             spoken: self.editor.spoken_text(),
-            font_size: self.editor.font_size,
+            font_size,
         })
     }
     /// Dispatch a native Slint key. Returns true when consumed.

@@ -12,6 +12,10 @@ pub use generated::MathInputWindow;
 use generated::MathView;
 
 fn refresh(ui: &MathInputWindow, controller: &MathInputController) {
+    refresh_view(ui, controller, false);
+}
+
+fn refresh_view(ui: &MathInputWindow, controller: &MathInputController, imported: bool) {
     match controller.view(ui.window().scale_factor()) {
         Ok(view) => {
             ui.set_view(MathView {
@@ -24,7 +28,7 @@ fn refresh(ui: &MathInputWindow, controller: &MathInputController) {
                 font_size: view.font_size,
                 accessible_text: view.spoken.into(),
             });
-            ui.set_latex_source(view.latex.into());
+            ui.invoke_sync_latex(view.latex.into(), imported);
             ui.set_status(
                 controller
                     .error
@@ -148,7 +152,11 @@ pub fn create_window(
             let mut state = state.borrow_mut();
             state.error = state.editor.import_latex(&text).err();
             if let Some(ui) = weak.upgrade() {
-                refresh(&ui, &state);
+                if let Some(error) = &state.error {
+                    ui.set_status(error.to_string().into());
+                } else {
+                    refresh_view(&ui, &state, true);
+                }
             }
         });
     }

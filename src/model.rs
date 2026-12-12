@@ -1,6 +1,10 @@
 use crate::Error;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::LazyLock,
+};
 
 pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_DRAFT_BYTES: usize = 16 * 1024 * 1024;
@@ -40,9 +44,12 @@ impl Alphabet {
     pub(crate) fn apply(self, row: &mut Row) {
         for node in &mut row.nodes {
             if let Node::Symbol { text } = node {
+                if !text.is_ascii() {
+                    continue;
+                }
                 let key = format!("{}{{{text}}}", self.command());
-                if let Some((_, symbol)) = SYMBOLS.iter().find(|(name, _)| *name == key) {
-                    *text = (*symbol).into();
+                if let Some(symbol) = named_symbol(&key) {
+                    *text = symbol.into();
                 }
             } else if !matches!(node, Node::Styled { .. }) {
                 for child in node.children_mut() {
@@ -265,29 +272,34 @@ impl Node {
         };
         slots.into_iter().flatten().chain(grid.iter().flatten())
     }
-    pub fn children_mut(&mut self) -> Vec<&mut Row> {
-        match self {
-            Self::Symbol { .. } | Self::Function { .. } | Self::Text { .. } => vec![],
+    fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            Self::Symbol { .. } | Self::Function { .. } | Self::Text { .. }
+        )
+    }
+    pub fn children_mut(&mut self) -> impl Iterator<Item = &mut Row> {
+        let mut grid: &mut [Vec<Row>] = &mut [];
+        let slots = match self {
+            Self::Symbol { .. } | Self::Function { .. } | Self::Text { .. } => [None, None, None],
             Self::Fraction {
                 numerator,
                 denominator,
-            } => vec![numerator, denominator],
-            Self::Binomial { upper, lower } => vec![upper, lower],
-            Self::Accent { body, .. } | Self::Styled { body, .. } => vec![body],
-            Self::Stacked { base, over, under } => {
-                std::iter::once(base).chain(over).chain(under).collect()
+            } => [Some(numerator), Some(denominator), None],
+            Self::Binomial { upper, lower } => [Some(upper), Some(lower), None],
+            Self::Accent { body, .. } | Self::Styled { body, .. } | Self::Group { body, .. } => {
+                [Some(body), None, None]
             }
-            Self::Root { index, body } => index.iter_mut().chain(std::iter::once(body)).collect(),
-            Self::Script {
-                placement: _,
-                base,
-                sub,
-                sup,
-            } => std::iter::once(base).chain(sub).chain(sup).collect(),
-            Self::Group { body, .. } => vec![body],
-            Self::Large { lower, upper, .. } => lower.iter_mut().chain(upper).collect(),
-            Self::Matrix { cells, .. } => cells.iter_mut().flatten().collect(),
-        }
+            Self::Stacked { base, over, under } => [Some(base), over.as_mut(), under.as_mut()],
+            Self::Root { index, body } => [index.as_mut(), Some(body), None],
+            Self::Script { base, sub, sup, .. } => [Some(base), sub.as_mut(), sup.as_mut()],
+            Self::Large { lower, upper, .. } => [lower.as_mut(), upper.as_mut(), None],
+            Self::Matrix { cells, .. } => {
+                grid = cells;
+                [None, None, None]
+            }
+        };
+        slots.into_iter().flatten().chain(grid.iter_mut().flatten())
     }
     pub fn entry(&self) -> Option<&Row> {
         match self {
@@ -363,6 +375,12 @@ impl Node {
     }
 }
 impl Row {
+    pub(crate) fn allocate(next_id: &mut u64, nodes: Vec<Node>) -> Self {
+        let id = *next_id;
+        *next_id += 1;
+        Self { id, nodes }
+    }
+
     fn preceding_log(&self, index: usize) -> Option<u64> {
         self.nodes.get(index.checked_sub(1)?)?.log_owner()
     }
@@ -403,15 +421,18 @@ impl Row {
     }
 
     pub fn has_pending_delimiters(&self) -> bool {
-        self.nodes.iter().any(|node| {
-            matches!(
-                node,
-                Node::Group {
-                    pending: Some(_),
-                    ..
-                }
-            ) || node.children().any(Self::has_pending_delimiters)
-        })
+        self.nodes
+            .iter()
+            .filter(|node| !node.is_leaf())
+            .any(|node| {
+                matches!(
+                    node,
+                    Node::Group {
+                        pending: Some(_),
+                        ..
+                    }
+                ) || node.children().any(Self::has_pending_delimiters)
+            })
     }
 
     /// Resolve pending delimiters after a content edit. The callback gives
@@ -465,9 +486,9 @@ impl Row {
                 offset += 1;
                 true
             });
-            for node in &mut row.nodes {
+            for node in row.nodes.iter_mut().filter(|node| !node.is_leaf()) {
                 let radicand = node.radicand();
-                rows.extend(node.children_mut().into_iter().map(|child| {
+                rows.extend(node.children_mut().map(|child| {
                     let is_radicand = radicand == Some(child.id);
                     (child, is_radicand)
                 }));
@@ -477,7 +498,7 @@ impl Row {
     }
 
     pub(crate) fn centers_limits(&self) -> bool {
-        matches!(self.nodes.as_slice(), [Node::Function {name}] if matches!(name.as_str(), "lim"|"limsup"|"liminf"|"sup"|"inf"|"max"|"min"))
+        matches!(self.nodes.as_slice(), [Node::Function { name }] if is_limit_function(name))
             || matches!(
                 self.nodes.as_slice(),
                 [Node::Accent {
@@ -492,6 +513,7 @@ impl Row {
         }
         self.nodes
             .iter()
+            .filter(|node| !node.is_leaf())
             .flat_map(Node::children)
             .find_map(|r| r.find(id))
     }
@@ -501,11 +523,18 @@ impl Row {
         }
         self.nodes
             .iter_mut()
+            .filter(|node| !node.is_leaf())
             .flat_map(Node::children_mut)
             .find_map(|r| r.find_mut(id))
     }
     pub fn parent(&self, id: u64) -> Option<(u64, usize)> {
+        if self.id == id {
+            return None;
+        }
         for (i, node) in self.nodes.iter().enumerate() {
+            if node.is_leaf() {
+                continue;
+            }
             for child in node.children() {
                 if child.id == id {
                     return Some((self.id, i));
@@ -601,8 +630,7 @@ impl Row {
                     {
                         return Err(Error::new("Invalid delimiters in draft"));
                     }
-                    Node::Large { symbol, .. } if !"∑∏∫∮∬∭⋃⋂∐⨁⨂".contains(*symbol) =>
-                    {
+                    Node::Large { symbol, .. } if LargeOperator::by_symbol(*symbol).is_none() => {
                         return Err(Error::new("Unsupported large operator"));
                     }
                     Node::Matrix { cells, .. }
@@ -630,6 +658,9 @@ impl Row {
                 if *bytes > MAX_BYTES {
                     return Err(Error::new("Expression size limit exceeded"));
                 }
+                if node.is_leaf() {
+                    continue;
+                }
                 for child in node.children() {
                     visit(
                         child,
@@ -651,6 +682,24 @@ impl Row {
         Ok(())
     }
 }
+pub(crate) fn named_symbol(command: &str) -> Option<&'static str> {
+    static BY_NAME: LazyLock<HashMap<&str, &str>> =
+        LazyLock::new(|| SYMBOLS.iter().copied().collect());
+    BY_NAME.get(command).copied()
+}
+
+pub(crate) fn symbol_command(symbol: &str) -> Option<&'static str> {
+    static BY_SYMBOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
+        let mut names = HashMap::with_capacity(SYMBOLS.len());
+        for &(name, glyph) in SYMBOLS {
+            // The first spelling is canonical, e.g. \le before \leq.
+            names.entry(glyph).or_insert(name);
+        }
+        names
+    });
+    BY_SYMBOL.get(symbol).copied()
+}
+
 pub(crate) const SYMBOLS: &[(&str, &str)] = &[
     ("alpha", "α"),
     ("beta", "β"),
@@ -1183,16 +1232,48 @@ pub(crate) const SYMBOLS: &[(&str, &str)] = &[
     ("mathtt{y}", "𝚢"),
     ("mathtt{z}", "𝚣"),
 ];
-pub(crate) const LARGE_OPERATORS: &[(&str, char)] = &[
-    ("sum", '∑'),
-    ("prod", '∏'),
-    ("int", '∫'),
-    ("oint", '∮'),
-    ("iint", '∬'),
-    ("iiint", '∭'),
-    ("bigcup", '⋃'),
-    ("bigcap", '⋂'),
-    ("coprod", '∐'),
-    ("bigoplus", '⨁'),
-    ("bigotimes", '⨂'),
-];
+pub(crate) fn is_limit_function(name: &str) -> bool {
+    matches!(
+        name,
+        "lim" | "limsup" | "liminf" | "sup" | "inf" | "max" | "min"
+    )
+}
+
+pub(crate) fn is_integral(symbol: char) -> bool {
+    matches!(symbol, '∫' | '∮' | '∬' | '∭')
+}
+
+/// One vocabulary for typing, LaTeX, draft validation and spoken labels.
+pub(crate) struct LargeOperator {
+    pub command: &'static str,
+    pub symbol: char,
+    pub spoken: &'static str,
+}
+
+impl LargeOperator {
+    const fn new(command: &'static str, symbol: char, spoken: &'static str) -> Self {
+        Self {
+            command,
+            symbol,
+            spoken,
+        }
+    }
+
+    pub const ALL: &'static [Self] = &[
+        Self::new("sum", '∑', "sum"),
+        Self::new("prod", '∏', "product"),
+        Self::new("int", '∫', "integral"),
+        Self::new("oint", '∮', "contour integral"),
+        Self::new("iint", '∬', "double integral"),
+        Self::new("iiint", '∭', "triple integral"),
+        Self::new("bigcup", '⋃', "union"),
+        Self::new("bigcap", '⋂', "intersection"),
+        Self::new("coprod", '∐', "coproduct"),
+        Self::new("bigoplus", '⨁', "direct sum"),
+        Self::new("bigotimes", '⨂', "tensor product"),
+    ];
+
+    pub fn by_symbol(symbol: char) -> Option<&'static Self> {
+        Self::ALL.iter().find(|op| op.symbol == symbol)
+    }
+}

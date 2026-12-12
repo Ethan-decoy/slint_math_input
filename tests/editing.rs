@@ -230,6 +230,28 @@ fn known_latex_and_clipboard_text_preserve_fragments_at_a_selection() {
 }
 
 #[test]
+fn pasting_ascii_whitespace_preserves_the_selection_and_unfinished_group() {
+    for structured in [false, true] {
+        let mut editor = Editor::new();
+        editor.structured_typing = structured;
+        type_text(&mut editor, "(xy");
+        editor.apply(Action::Move(Direction::Left, true)).unwrap();
+        let selected = editor.draft().unwrap();
+        for blank in [" ", "  ", "\t\r\n"] {
+            editor.paste(blank).unwrap();
+            assert_eq!(editor.draft().unwrap(), selected);
+        }
+        // A mathematical thin space is a symbol, including when pasted alone.
+        editor.paste("\u{2009}").unwrap();
+        assert_eq!(editor.latex_preview(), r"\left(x\,\right.");
+        editor.apply(Action::Undo).unwrap();
+        assert_eq!(editor.draft().unwrap(), selected);
+        editor.apply(Action::Undo).unwrap();
+        assert_eq!(editor.latex_preview(), "");
+    }
+}
+
+#[test]
 fn failed_import_is_atomic_and_has_a_source_location() {
     let mut editor = Editor::new();
     type_text(&mut editor, "x+1");

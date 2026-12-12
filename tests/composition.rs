@@ -3,7 +3,7 @@
 use slint::{
     ComponentHandle, SharedString,
     platform::{
-        Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
+        Clipboard, Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
     },
 };
@@ -44,6 +44,9 @@ impl Platform for TestPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
     }
+    fn clipboard_text(&self, _: Clipboard) -> Option<String> {
+        Some("999".into())
+    }
 }
 #[derive(Default)]
 struct MemoryClipboard(String);
@@ -78,19 +81,19 @@ fn paint(adapter: &MinimalSoftwareWindow) -> Vec<slint::Rgb8Pixel> {
     pixels
 }
 fn native_key(ui: &host::Host, text: SharedString) {
-    ui.window()
-        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-    ui.window()
-        .dispatch_event(WindowEvent::KeyReleased { text });
+    shortcut(ui, &[], text, false);
 }
-#[test]
-fn standard_editor_embeds_with_keypad_focus_and_host_owned_submission() {
+fn setup(
+    clipboard: impl ClipboardAccess + 'static,
+) -> (
+    host::Host,
+    Rc<MinimalSoftwareWindow>,
+    Rc<RefCell<MathInputController>>,
+) {
     let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(TestPlatform(adapter.clone()))).unwrap();
     let ui = host::Host::new().unwrap();
-    let state = Rc::new(RefCell::new(MathInputController::with_clipboard(
-        MemoryClipboard::default(),
-    )));
+    let state = Rc::new(RefCell::new(MathInputController::with_clipboard(clipboard)));
     ui.set_view(view(state.borrow().view(1.0).unwrap()));
     {
         let state = state.clone();
@@ -134,6 +137,173 @@ fn standard_editor_embeds_with_keypad_focus_and_host_owned_submission() {
     ui.show().unwrap();
     ui.invoke_focus_input();
     paint(&adapter);
+    (ui, adapter, state)
+}
+
+fn shortcut(ui: &host::Host, modifiers: &[Key], text: impl Into<SharedString>, repeat: bool) {
+    let dispatch = |event| ui.window().dispatch_event(event);
+    for &modifier in modifiers {
+        dispatch(WindowEvent::KeyPressed {
+            text: modifier.into(),
+        });
+    }
+    let text = text.into();
+    dispatch(WindowEvent::KeyPressed { text: text.clone() });
+    if repeat {
+        dispatch(WindowEvent::KeyPressRepeated { text: text.clone() });
+    }
+    dispatch(WindowEvent::KeyReleased { text });
+    for &modifier in modifiers.iter().rev() {
+        dispatch(WindowEvent::KeyReleased {
+            text: modifier.into(),
+        });
+    }
+}
+
+#[test]
+fn native_input_uses_the_same_effective_font_size_as_the_formula() {
+    let (ui, adapter, state) = setup(MemoryClipboard::default());
+    native_key(&ui, "1/2".into());
+    for (requested, effective) in [
+        (0.0, 12.0),
+        (28.5, 28.5),
+        (500.0, 144.0),
+        (f32::INFINITY, 32.0),
+        (f32::NAN, 32.0),
+    ] {
+        let mut controller = state.borrow_mut();
+        controller.editor.font_size = requested;
+        let data = controller.view(1.0).unwrap();
+        assert_eq!(data.font_size, effective);
+        controller.editor.font_size = effective;
+        let reference = controller.editor.layout();
+        assert_eq!(
+            (data.width, data.height),
+            (reference.width, reference.height)
+        );
+        ui.set_view(view(data));
+        paint(&adapter);
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
+fn held_cut_preserves_the_original_fragment_for_paste() {
+    let (ui, _, state) = setup(MemoryClipboard::default());
+    native_key(&ui, "12".into());
+    shortcut(&ui, &[], "3", true);
+    shortcut(&ui, &[Key::Shift], Key::LeftArrow, true);
+    shortcut(&ui, &[Key::Control], "x", true);
+    assert_eq!(state.borrow().editor.latex().unwrap(), "12");
+    shortcut(&ui, &[Key::Control], "v", false);
+    assert_eq!(state.borrow().editor.latex().unwrap(), "1233");
+    shortcut(&ui, &[Key::Control], "z", false);
+    assert_eq!(state.borrow().editor.latex().unwrap(), "12");
+    shortcut(&ui, &[Key::Control, Key::Shift], "Z", false);
+    assert_eq!(state.borrow().editor.latex().unwrap(), "1233");
+    ui.hide().unwrap();
+}
+
+#[test]
+fn held_return_only_submits_once() {
+    let (ui, _, _) = setup(MemoryClipboard::default());
+    native_key(&ui, Key::Tab.into());
+    assert!(!ui.get_input_focused());
+    // A keypad button returns focus to the editor before key release.
+    shortcut(&ui, &[], Key::Return, true);
+    assert!(ui.get_input_focused());
+    assert_eq!(ui.get_submissions(), 0);
+    shortcut(&ui, &[], Key::Return, true);
+    assert_eq!(ui.get_submissions(), 1);
+    native_key(&ui, Key::Return.into());
+    assert_eq!(ui.get_submissions(), 2);
+    ui.hide().unwrap();
+}
+
+#[test]
+fn holding_space_to_switch_pages_preserves_the_formula_selection() {
+    let (ui, _, state) = setup(MemoryClipboard::default());
+    native_key(&ui, "123".into());
+    shortcut(&ui, &[Key::Control], "a", false);
+    let selected = state.borrow().editor.draft().unwrap();
+    native_key(&ui, Key::Tab.into());
+    // Moving focus before release must activate neither page.
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Space.into(),
+    });
+    native_key(&ui, Key::Tab.into());
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Space.into(),
+    });
+    assert_eq!(ui.get_page(), 0);
+    assert!(!ui.get_input_focused());
+    shortcut(&ui, &[], Key::Space, true);
+    assert_eq!(ui.get_page(), 1);
+    assert!(ui.get_input_focused());
+    assert_eq!(state.borrow().editor.draft().unwrap(), selected);
+    ui.hide().unwrap();
+}
+
+#[test]
+fn modified_shortcuts_cannot_bypass_the_host_clipboard() {
+    let (ui, _, state) = setup(MemoryClipboard("42".into()));
+    native_key(&ui, "123".into());
+    shortcut(&ui, &[Key::Control], "a", false);
+    let selected = state.borrow().editor.draft().unwrap();
+    for (modifiers, key) in [
+        (&[Key::Control, Key::Alt][..], "v"),
+        (&[Key::Meta][..], "x"),
+        (&[Key::Meta][..], "v"),
+    ] {
+        shortcut(&ui, modifiers, key, false);
+        assert_eq!(state.borrow().editor.draft().unwrap(), selected);
+    }
+    shortcut(&ui, &[Key::Control], "v", false);
+    assert_eq!(state.borrow().editor.latex().unwrap(), "42");
+    shortcut(&ui, &[Key::AltGr], "+", false);
+    native_key(&ui, "x".into());
+    assert_eq!(state.borrow().editor.latex().unwrap(), "42+x");
+    ui.hide().unwrap();
+}
+
+#[test]
+fn failed_clipboard_access_preserves_selection_and_history() {
+    struct Unavailable;
+    impl ClipboardAccess for Unavailable {
+        fn read_text(&mut self) -> Result<String, Error> {
+            Err(Error {
+                message: "read failed".into(),
+                offset: None,
+            })
+        }
+        fn write_text(&mut self, _: String) -> Result<(), Error> {
+            Err(Error {
+                message: "write failed".into(),
+                offset: None,
+            })
+        }
+    }
+    let (ui, _, state) = setup(Unavailable);
+    native_key(&ui, "1/2".into());
+    native_key(&ui, "3".into());
+    shortcut(&ui, &[Key::Control], "z", false);
+    shortcut(&ui, &[Key::Control], "a", false);
+    let selected = state.borrow().editor.draft().unwrap();
+    for (key, message) in [("x", "write failed"), ("v", "read failed")] {
+        shortcut(&ui, &[Key::Control], key, false);
+        let state = state.borrow();
+        assert_eq!(state.error.as_ref().unwrap().message, message);
+        assert_eq!(state.editor.draft().unwrap(), selected);
+    }
+    shortcut(&ui, &[Key::Control], "y", false);
+    assert_eq!(state.borrow().editor.latex().unwrap(), r"\frac{1}{23}");
+    assert!(state.borrow().error.is_none());
+    ui.hide().unwrap();
+}
+
+#[test]
+fn standard_editor_embeds_with_keypad_focus_and_host_owned_submission() {
+    let (ui, adapter, state) = setup(MemoryClipboard::default());
     native_key(&ui, "1/".into());
     paint(&adapter);
     let position = slint::LogicalPosition::new(492.0, 480.0);

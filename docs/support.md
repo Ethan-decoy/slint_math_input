@@ -37,7 +37,22 @@ The symbol and parser vocabularies are in `src/model.rs` and `src/latex.rs`.
 Standard LaTeX operators use their commands; application names such as `mean`,
 `nCr`, `floor` and `mod` export through `\operatorname`. The latter is a function
 name, distinct from TeX's modular-congruence commands. Greek variants stay distinct.
+The catalog and typed names `Re` and `Im` insert upright functions. Importing
+the explicit LaTeX commands `\Re` and `\Im` inserts the symbols ℜ and ℑ.
 Commands outside this subset return an error with a byte offset where available.
+This includes unsupported escapes within `\text` and `\mathrm`. Use
+`\textbackslash ` for a literal backslash in a text run. The separator space
+is consumed and additional spaces are retained.
+
+In math mode, an explicit control space (`\ `) survives export, including at
+the end of a script or a matrix cell. Other whitespace in raw LaTeX is ignored.
+Unicode spacing characters entered directly can be exported as a `\text` run
+to preserve the character. When edits turn an operator with explicit placement
+into a compound base, the editor uses `\mathop{…}\limits` or
+`\mathop{…}\nolimits`. These two forms are the supported uses of `\mathop`.
+A missing argument immediately before a closing delimiter or a matrix separator
+is an import error.
+
 Macros, arbitrary environments/packages, colors, general font selection/shaping,
 multiline text paragraphs and general TeX expansion are unsupported. Display/text
 style declarations are normalized to this display-oriented input surface.
@@ -65,7 +80,11 @@ for field-by-field Tab navigation and explicit scope exit.
   whole atoms in the nearest shared row. Rendering, replacement and clipboard
   export use that same normalized selection. A pointer drag keeps its starting
   position as it crosses rows, so returning to that point collapses the selection.
-  With a selection, delimiter keys wrap the selected expression.
+  With a selection, delimiter keys wrap the selected expression. After the
+  selection collapses, Backspace and Delete act at the caret alone.
+- Typing a matching bar restores a deleted left absolute-value or norm delimiter.
+  Bounded integral templates open with both limits blank, including contour and
+  multiple integrals. Summation and product templates retain their `n=` prefix.
 - Backspace after a fraction enters its denominator. Backspace at a fraction
   child's left boundary removes the fraction bar and preserves both rows. Delete
   at the corresponding right boundary follows the same preservation principle.
@@ -93,6 +112,9 @@ for field-by-field Tab navigation and explicit scope exit.
   At the root these keys are returned to the host. Home/End move within the current row.
   Ctrl/Cmd+Home/End move to document boundaries. Ctrl/Cmd+Backspace/Delete delete
   to the current row boundary. There is no word-level Ctrl+arrow navigation yet.
+- Shrinking a matrix preserves the active cell when it survives. If an empty
+  active cell is removed, the caret moves to the nearest remaining row or
+  column, keeping the other coordinate whenever possible.
 - Pointer placement and dragging use the same logical geometry as rendering.
   Clicking before a single-atom scripted base, such as `\log_b` or `x^2`, inserts
   in its parent row, including through single-atom styles and decorations; a
@@ -100,7 +122,8 @@ for field-by-field Tab navigation and explicit scope exit.
   placeholders and the script rows remain directly editable. Clicks beyond the
   formula's horizontal edges stay in the root row rather than entering a nearby
   nested slot, such as a root's degree.
-  The viewport follows the active caret. Formula-surface wheel scrolling,
+  The viewport follows the active caret while keeping visible content stationary
+  during pointer drags within the surface. Formula-surface wheel scrolling,
   touch handles, double-click word selection and mobile keyboards are not provided.
 - The standard mathematical keypad has numeric, alphabetic (including case switching) and
   a function/structure catalog with a fixed category bar. Selecting a category shows
@@ -111,15 +134,19 @@ for field-by-field Tab navigation and explicit scope exit.
   it preserves the document and selection. The selection latch extends subsequent
   arrow/Home/End moves and resets after an edit. Functions insert their names;
   parentheses are available separately. The host restores focus to its active input
-  after keypad actions. Submit remains a separate host intent.
+  after keypad actions. Tab scrolls the focused catalog button into view.
+  Space activates a button on release while it still has focus. Return
+  activates it on the first press. Submit remains a separate host intent.
 - Ctrl/Cmd+A/C/X/V/Z, Shift+Z and Y implement selection, LaTeX clipboard exchange,
   undo and redo. Without a selection, Copy exports the whole formula and Cut
-  leaves it in place. Empty mathematical fragments and unsupported LaTeX leave
-  the document and selection intact.
+  leaves it in place. Holding Cut keeps the original fragment on the clipboard.
+  Empty mathematical fragments, ASCII whitespace alone and unsupported LaTeX
+  leave the document and selection intact. A typed Space still navigates.
 - Pasting content or inserting several characters together takes one undo step.
   A single typed key that expands a shortcut in structured mode also retains the
   literal spelling for undo when it fits the document limits. History stores at
-  most 128 entries.
+  most 128 entries. Intermediate structures in a batch must fit the same
+  nesting limit as individual keystrokes. Failure rolls back the entire batch.
   Undo restores the selection even when a replacement contains the same formula.
   Cursor movements alone leave history intact. Importing LaTeX or restoring a
   draft records changes to the document, caret, selection or shortcut continuation.
@@ -188,9 +215,10 @@ durability remain the host/filesystem's responsibility. The demo saves only when
 **Save draft** is clicked and restores that file on the next launch.
 
 Limits: 10,000 nodes, nesting depth 64, 2 MiB document text, 16 MiB draft input,
-16×16 matrix cells, and 32 million raster pixels. Raster density must be within
-0.5–4; layout font size is clamped to 12–144 logical pixels. A limit error retains
-the previous valid editor state. A host should display rendering errors and keep
+16×16 matrix cells, and 33,554,432 raster pixels (32,768 pixels per side at most).
+Raster density must be within 0.5–4. Both layout and the native input clamp
+font sizes to 12–144 logical pixels and use 32 for non-finite values. A limit
+error retains the previous valid editor state. A host should display rendering errors and keep
 the draft available rather than treating a failed image as lost content.
 
 ## Native integration and remaining verification
@@ -202,7 +230,7 @@ the draft available rather than treating a failed image as lost content.
 | Focus and submission | Native TextInput focus; Tab delegates at root; Return emits intent | Focus switches between instances, root Tab advances to the second input; Return callback; structure exit | Real desktop focus traversal with surrounding controls |
 | Input methods | Slint native TextInput owns preedit; committed text reaches the model | Ordinary committed text through actual TextInput callbacks | Windows Chinese/Japanese composition, candidate confirmation, cancel and cursor relocation; Linux/macOS IME |
 | Clipboard | Persistent native clipboard handle; injectable host adapter | Copy/cut/paste, failure preservation and undo using an isolated adapter | Real OS clipboard interoperability, Wayland ownership |
-| Accessibility | Native editable item, configurable label, structural spoken summary with blank slots | Summary content and Slint compilation | NVDA/VoiceOver/Orca navigation, math-tree semantics and selection announcements |
+| Accessibility | Native editable item, configurable label, English structural spoken summary with blank slots | Bounds and annotation endings, distinct empty and omitted fields, visible focus on active catalog keys | NVDA/VoiceOver/Orca navigation, math-tree semantics and selection announcements |
 | Layout and scale | Shared caret/selection/hit geometry; software-rendered STIX math | Pointer at 18/32/60 px; offscreen 1.5/2/3 scale-factor events and pointer dispatch; formula corpus and native window screenshot | Real device scaling, font fallback, high contrast and theme integration |
 | Persistence | Validated JSON, undoable restore, atomic file replacement | Save/load an incomplete fraction, 64-level nesting, replace an existing file, failure preservation | Application recovery policy and long-lived schema migrations |
 

@@ -1,5 +1,5 @@
 //! User-level continuous typing: command expansion, fields, grouping and history.
-use slint_math_input::{Action, Direction, Editor, Position, Template};
+use slint_math_input::{Action, Direction, Editor, Position, Template, catalog};
 
 fn editor() -> Editor {
     let mut editor = Editor::new();
@@ -11,6 +11,99 @@ fn typed(editor: &mut Editor, text: &str) {
         editor.apply(Action::Insert(ch.to_string())).unwrap();
         editor.validate().unwrap();
     }
+}
+
+#[test]
+fn longer_commands_survive_an_earlier_symbol_or_template_expansion() {
+    for name in [
+        "epsilon",
+        "exists",
+        "upsilon",
+        "varepsilon",
+        "Upsilon",
+        "simeq",
+        "subseteq",
+        "supseteq",
+        "subsetneq",
+        "supsetneq",
+        "nexists",
+        "coloneqq",
+        "cdots",
+        "binomialdist",
+        "chisqdist",
+        "loggamma",
+        "setminus",
+    ] {
+        assert!(catalog::is_typing_command(name));
+        let mut reference = Editor::new();
+        reference.import_latex(&format!(r"a+\{name}+b")).unwrap();
+        for structured in [false, true] {
+            let mut keys = Editor::new();
+            keys.structured_typing = structured;
+            keys.import_latex("a++b").unwrap();
+            keys.set_position(
+                Position {
+                    offset: 2,
+                    ..keys.cursor()
+                },
+                false,
+            )
+            .unwrap();
+            let mut batch = keys.clone();
+            typed(&mut keys, name);
+            batch.paste(name).unwrap();
+            assert_eq!(
+                keys.latex_preview(),
+                reference.latex().unwrap(),
+                "{name}, structured={structured}"
+            );
+            assert_eq!(keys.draft().unwrap(), batch.draft().unwrap());
+            batch.apply(Action::Undo).unwrap();
+            assert_eq!(batch.latex().unwrap(), "a++b");
+        }
+    }
+}
+
+#[test]
+fn explicit_command_boundaries_survive_a_longer_match_and_literal_undo() {
+    for (keys, expected, literal) in [
+        (r"a\sinh", r"a\sinh", r"a\backslash sinh"),
+        (r"\subseteq", r"\subseteq", r"\backslash subseteq"),
+        (r"\epsilon", r"\epsilon", r"\backslash epsilon"),
+        (r"a\varepsilon", r"a\varepsilon", r"a\backslash varepsilon"),
+    ] {
+        let mut structured = editor();
+        let mut plain = Editor::new();
+        for ed in [&mut plain, &mut structured] {
+            typed(ed, keys);
+            assert_eq!(ed.latex().unwrap(), expected, "{keys}");
+        }
+        structured.apply(Action::Undo).unwrap();
+        assert_eq!(structured.latex().unwrap(), literal);
+        structured.apply(Action::Redo).unwrap();
+        assert_eq!(structured.latex().unwrap(), expected);
+    }
+}
+
+#[test]
+fn continuing_a_shortcut_respects_history_and_explicit_boundaries() {
+    let mut editor = editor();
+    typed(&mut editor, "subset");
+    assert_eq!(editor.latex().unwrap(), r"\subset");
+    typed(&mut editor, "e");
+    editor.apply(Action::Undo).unwrap();
+    editor.apply(Action::Redo).unwrap();
+    typed(&mut editor, "q");
+    assert_eq!(editor.latex().unwrap(), r"\subseteq");
+    editor.apply(Action::Undo).unwrap();
+    assert_eq!(editor.latex().unwrap(), "subseteq");
+    editor.apply(Action::Redo).unwrap();
+    typed(&mut editor, "+subset eq");
+    assert_eq!(editor.latex().unwrap(), r"\subseteq +\subset eq");
+
+    editor.import_latex(r"\subset").unwrap();
+    typed(&mut editor, "eq");
+    assert_eq!(editor.latex().unwrap(), r"\subset eq");
 }
 
 #[test]
@@ -548,6 +641,48 @@ fn batched_input_sees_the_same_delimiters_as_single_keys() {
     assert_eq!(batch.draft().unwrap(), before);
     batch.apply(Action::Redo).unwrap();
     assert_eq!(batch.draft().unwrap(), keys.draft().unwrap());
+}
+
+#[test]
+fn batched_input_checks_the_nesting_limit_before_a_typed_root_closes() {
+    // The shortcut's opening parenthesis adds a temporary level until ')' arrives.
+    let mut at_limit = editor();
+    at_limit.apply(Action::Insert("(".repeat(62))).unwrap();
+    let mut keys = at_limit.clone();
+    typed(&mut keys, "sqrt(x)");
+    at_limit.apply(Action::Insert("sqrt(x)".into())).unwrap();
+    assert_eq!(at_limit.draft().unwrap(), keys.draft().unwrap());
+
+    let mut over_limit = editor();
+    over_limit.apply(Action::Insert("(".repeat(63))).unwrap();
+    let saved = over_limit.draft().unwrap();
+    let mut keys = over_limit.clone();
+    typed(&mut keys, "sqrt");
+    assert!(keys.apply(Action::Insert("(".into())).is_err());
+    let error = over_limit
+        .apply(Action::Insert("sqrt(x)".into()))
+        .unwrap_err();
+    assert!(error.message.contains("nesting limit"));
+    assert_eq!(over_limit.draft().unwrap(), saved);
+    assert!(over_limit.paste("sqrt(x)").is_err());
+    assert_eq!(over_limit.draft().unwrap(), saved);
+    over_limit.apply(Action::Undo).unwrap();
+    assert_eq!(over_limit.latex_preview(), "");
+    over_limit.apply(Action::Redo).unwrap();
+    assert_eq!(over_limit.draft().unwrap(), saved);
+}
+
+#[test]
+fn a_batch_of_right_first_delimiters_checks_the_depth_of_its_captured_content() {
+    let mut editor = editor();
+    let before = editor.draft().unwrap();
+    editor.paste(&format!("{}x", ")".repeat(64))).unwrap();
+    let accepted = editor.draft().unwrap();
+    editor.apply(Action::Undo).unwrap();
+    assert!(editor.paste(&format!("{}x", ")".repeat(65))).is_err());
+    assert_eq!(editor.draft().unwrap(), before);
+    editor.apply(Action::Redo).unwrap();
+    assert_eq!(editor.draft().unwrap(), accepted);
 }
 
 #[test]

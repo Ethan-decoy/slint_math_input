@@ -57,6 +57,26 @@ fn every_catalog_insertion_is_valid_undoable_and_draft_restorable() {
 }
 
 #[test]
+fn integral_templates_start_with_blank_bounds_without_a_summation_index() {
+    for (name, symbol) in [("int", '∫'), ("oint", '∮'), ("iint", '∬'), ("iiint", '∭')] {
+        for action in [
+            Action::Insert(name.into()),
+            Action::Template(Template::LargeOperator {
+                symbol,
+                bounded: true,
+            }),
+        ] {
+            let mut editor = Editor::new();
+            editor.apply(action).unwrap();
+            insert(&mut editor, "D");
+            move_to(&mut editor, Direction::Right);
+            insert(&mut editor, "1");
+            assert_eq!(editor.latex().unwrap(), format!(r"\{name}_{{D}}^{{1}}"));
+        }
+    }
+}
+
+#[test]
 fn limit_conditions_are_centered_editable_and_leave_for_the_function_body() {
     let mut editor = Editor::new();
     editor.insert_catalog("lim").unwrap();
@@ -262,6 +282,9 @@ fn common_latex_structures_and_symbols_canonicalize_without_losing_content() {
         r"\left(x\rightarrow y\right)",
         r"\lim\nolimits_{x\to0}f(x)+\int\limits_{0}^{1}f(x)dx",
         r"\operatorname*{argmax}_{x}f(x)",
+        r"{\mathop{{ab}_{k}}\nolimits_{i}^{j}}^{2}",
+        r"\mathop{\sum_{i=1}^{n}}\limits_{m}+\mathop{x}\limits y",
+        r"\begin{matrix}\frac{a}{\&}&\text{if x\&y}\\\text{a\\b}&\text{\{end\}}\end{matrix}",
     ];
     for source in corpus {
         let mut editor = Editor::new();
@@ -286,6 +309,174 @@ fn common_latex_structures_and_symbols_canonicalize_without_losing_content() {
 }
 
 #[test]
+fn operator_placement_before_a_variable_survives_clipboard_exchange() {
+    for (source, expected) in [
+        (
+            r"\operatorname*{argmax} x",
+            r"\operatorname{argmax}\limits x",
+        ),
+        (r"\lim\nolimits x", r"\lim\nolimits x"),
+        (r"\lim\limits_{n} x", r"\lim\limits_{n}x"),
+    ] {
+        let mut editor = Editor::new();
+        editor.import_latex(source).unwrap();
+        assert_eq!(editor.latex().unwrap(), expected, "{source}");
+        let mut pasted = Editor::new();
+        pasted.paste(&editor.copy_for_clipboard()).unwrap();
+        assert_eq!(pasted.latex().unwrap(), expected, "{source}");
+    }
+}
+
+#[test]
+fn editing_an_operator_base_keeps_placement_and_script_scope_on_exchange() {
+    for (source, expected) in [
+        (r"\lim\limits_{n}^{m}x", r"\mathop{\lim a}\limits_{n}^{m}x"),
+        (r"\lim\nolimits x", r"\mathop{\lim a}\nolimits x"),
+        (
+            r"\operatorname*{argmax}_{y}x",
+            r"\mathop{\operatorname{argmax}a}\limits_{y}x",
+        ),
+    ] {
+        let mut editor = Editor::new();
+        editor.import_latex(source).unwrap();
+        editor.apply(Action::Home(false)).unwrap();
+        move_to(&mut editor, Direction::Right);
+        move_to(&mut editor, Direction::Right);
+        insert(&mut editor, "a");
+        assert_eq!(editor.latex().unwrap(), expected, "{source}");
+
+        let mut pasted = Editor::new();
+        pasted.paste(&editor.copy_for_clipboard()).unwrap();
+        assert_eq!(pasted.latex().unwrap(), expected);
+        assert_eq!(pasted.spoken_text(), editor.spoken_text());
+        assert_eq!(pasted.layout().height, editor.layout().height);
+    }
+}
+
+#[test]
+fn escaped_math_spaces_survive_script_cell_and_clipboard_boundaries() {
+    for source in [
+        r"\ ",
+        r"x\ y\ ",
+        r"x^{\ }",
+        r"\begin{matrix}x\ &\text{a\&b}\\\ &\text{c\_d}\end{matrix}",
+    ] {
+        let mut editor = Editor::new();
+        editor.import_latex(source).unwrap();
+        assert_eq!(editor.latex().unwrap(), source);
+        let mut pasted = Editor::new();
+        pasted.paste(&editor.copy_for_clipboard()).unwrap();
+        assert_eq!(pasted.latex().unwrap(), source);
+        assert_eq!(pasted.spoken_text(), editor.spoken_text());
+    }
+}
+
+#[test]
+fn unicode_spaces_entered_as_symbols_do_not_disappear_on_paste() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "a\u{a0}b\u{2005}^2");
+    let mut pasted = Editor::new();
+    pasted.paste(&editor.copy_for_clipboard()).unwrap();
+    assert_eq!(pasted.spoken_text(), editor.spoken_text());
+    assert_eq!(pasted.latex().unwrap(), editor.latex().unwrap());
+    pasted.import_latex("a\u{a0}b\u{2005}").unwrap();
+    assert_eq!(pasted.latex().unwrap(), "ab");
+}
+
+#[test]
+fn missing_arguments_cannot_consume_closing_delimiters_or_matrix_separators() {
+    let mut editor = Editor::new();
+    editor.import_latex("x+y").unwrap();
+    editor.apply(Action::Move(Direction::Left, true)).unwrap();
+    let selected = editor.draft().unwrap();
+    for (source, boundary) in [
+        (r"\frac{2})", ')'),
+        (r"  $α^]$", ']'),
+        (r"\begin{matrix}\frac{a}&\text{x\&y}\end{matrix}", '&'),
+        (r"\begin{aligned}a_&=b\end{aligned}", '&'),
+    ] {
+        let error = editor.paste(source).unwrap_err();
+        assert_eq!(error.offset, source.find(boundary), "{source}");
+        assert_eq!(editor.draft().unwrap(), selected, "{source}");
+        assert!(editor.import_latex(source).is_err(), "{source}");
+        assert_eq!(editor.draft().unwrap(), selected, "{source}");
+    }
+}
+
+#[test]
+fn unbraced_arguments_obey_the_same_nesting_limit_as_braced_rows() {
+    let mut editor = Editor::new();
+    editor
+        .import_latex(&format!("{}x", r"\sqrt ".repeat(64)))
+        .unwrap();
+    let before = editor.draft().unwrap();
+    let source = format!("{}x", r"\sqrt ".repeat(65));
+    let error = editor.import_latex(&source).unwrap_err();
+    assert_eq!(error.offset, source.find('x'));
+    assert_eq!(editor.draft().unwrap(), before);
+}
+
+#[test]
+fn script_markers_and_braces_do_not_spend_the_node_budget_twice() {
+    // Each term contains four nodes for x, three for the sum and three for lim.
+    let mut source = Editor::new();
+    source
+        .import_latex(&r"x_n^m\sum_i^k\lim\limits_j".repeat(1000))
+        .unwrap();
+    let canonical = source.latex().unwrap();
+    let mut pasted = Editor::new();
+    pasted.paste(&source.copy_for_clipboard()).unwrap();
+    assert_eq!(pasted.latex().unwrap(), canonical);
+    let oversized = format!("{canonical}a");
+    assert_eq!(
+        pasted.import_latex(&oversized).unwrap_err().offset,
+        Some(canonical.len())
+    );
+    assert_eq!(pasted.latex().unwrap(), canonical);
+}
+
+#[test]
+fn unsupported_escapes_in_text_and_names_preserve_the_selection() {
+    let mut editor = Editor::new();
+    editor.import_latex("a+b").unwrap();
+    editor.apply(Action::Move(Direction::Left, true)).unwrap();
+    let selected = editor.draft().unwrap();
+    for (source, invalid) in [
+        (r"  $$\text{公式\unknown{x}}$$", r"\unknown"),
+        (r"\mathrm{\alpha}", r"\alpha"),
+        (r"\text{\textbackslashx}", r"\textbackslashx"),
+        (r"\text{a\?b}", r"\?"),
+        (r"\operatorname{arg\max}", r"\max"),
+        (r"\begin{\matrix}x\end{matrix}", r"\matrix"),
+    ] {
+        let error = editor.paste(source).unwrap_err();
+        assert_eq!(error.offset, source.find(invalid), "{source}");
+        assert_eq!(editor.draft().unwrap(), selected, "{source}");
+        assert!(editor.import_latex(source).is_err(), "{source}");
+        assert_eq!(editor.draft().unwrap(), selected, "{source}");
+    }
+}
+
+#[test]
+fn literal_text_escapes_keep_spaces_and_command_boundaries() {
+    for (source, literal) in [
+        (r"\text{\{a\}\ \#\%\&\$\_\^\~\\}", r"{a} #%&$_^~\"),
+        (
+            r"\mathrm{a\textbackslash b\textasciicircum  c\textasciitilde}",
+            r"a\b^ c~",
+        ),
+        (r"\text{\backslash!}", r"\!"),
+    ] {
+        let mut editor = Editor::new();
+        editor.import_latex(source).unwrap();
+        assert_eq!(editor.spoken_text(), literal, "{source}");
+        let canonical = editor.latex().unwrap();
+        editor.import_latex(&canonical).unwrap();
+        assert_eq!(editor.spoken_text(), literal, "{canonical}");
+    }
+}
+
+#[test]
 fn explicit_limit_placement_survives_exchange_and_changes_geometry() {
     let mut below = Editor::new();
     below.import_latex(r"\lim\limits_{x\to0}f(x)").unwrap();
@@ -301,6 +492,24 @@ fn explicit_limit_placement_survives_exchange_and_changes_geometry() {
             .unwrap(),
         side.latex().unwrap()
     );
+}
+
+#[test]
+fn equivalent_symbol_names_keep_their_canonical_export_spelling() {
+    for (source, expected) in [
+        (
+            r"a\leq b\geq c\neq d\rightarrow e",
+            r"a\le b\ge c\ne d\to e",
+        ),
+        ("ℜ+ℑ", r"\Re +\Im"),
+        (r"\mathfrak{R}+\mathfrak{I}", r"\mathfrak{R}+\mathfrak{I}"),
+    ] {
+        let mut editor = Editor::new();
+        editor.import_latex(source).unwrap();
+        assert_eq!(editor.latex().unwrap(), expected);
+        editor.import_latex(expected).unwrap();
+        assert_eq!(editor.latex().unwrap(), expected);
+    }
 }
 
 #[test]
@@ -387,6 +596,10 @@ fn new_templates_capture_the_selection_and_fail_atomically() {
     }
     for source in [
         r"\int_a_b",
+        r"\mathop{x}",
+        r"\mathop x\limits",
+        r"\mathop{xy}\limitsfoo_n",
+        r"\mathop{xy}_n\limits",
         r"\begin{cases}a&b&c\end{cases}",
         r"\begin{pmatrix}1&2\\3\end{pmatrix}",
     ] {

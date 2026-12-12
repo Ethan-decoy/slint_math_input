@@ -371,6 +371,41 @@ fn assert_keypad_contrast(adapter: &MinimalSoftwareWindow, context: &str) {
 }
 
 #[test]
+fn keyboard_traversal_scrolls_the_full_catalog_key_into_view() {
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(adapter.clone()))).unwrap();
+    let ui = host::Host::new().unwrap();
+    let token = Rc::new(RefCell::new(SharedString::new()));
+    let activated = token.clone();
+    ui.on_keypad(move |key, _| *activated.borrow_mut() = key);
+    ui.set_view(view(MathInputController::new().view(1.0).unwrap()));
+    ui.set_page(2);
+    ui.set_category(1);
+    ui.window().set_size(slint::PhysicalSize::new(1000, 500));
+    ui.show().unwrap();
+    ui.invoke_focus_input();
+    paint(&adapter);
+    // Tab to the first key that needs scrolling. Its top is 88px into
+    // the catalog and all 38px of the key must fit in the 102px viewport.
+    for _ in 0..60 {
+        native_key(&ui, &SharedString::from(Key::Tab));
+        slint::platform::update_timers_and_animations();
+        if ui.get_catalog_offset() < 0.0 {
+            break;
+        }
+    }
+    let offset = ui.get_catalog_offset();
+    native_key(&ui, &SharedString::from(Key::Return));
+    assert_eq!(token.borrow().as_str(), "catalog:fn-round");
+    assert!(
+        (0.0..=102.0 - 38.0).contains(&(offset + 88.0)),
+        "offset {offset}"
+    );
+    assert!(ui.get_input_focused());
+    ui.hide().unwrap();
+}
+
+#[test]
 fn mouse_keypad_enters_edits_and_exchanges_math_without_losing_native_focus() {
     let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(TestPlatform(adapter.clone()))).unwrap();
@@ -480,8 +515,17 @@ fn mouse_keypad_enters_edits_and_exchanges_math_without_losing_native_focus() {
     for activate in [Key::Return, Key::Space] {
         ui.invoke_focus_input();
         native_key(&ui, &SharedString::from(Key::Tab));
-        paint(&adapter);
+        let pixels = paint(&adapter);
         assert!(!ui.get_input_focused());
+        // Tab lands on the already active numeric page. Its focus ring must
+        // remain distinct from that page's dark fill.
+        let border = luminance(pixels[228 * 1000 + 14]);
+        let fill = luminance(pixels[228 * 1000 + 20]);
+        let contrast = (fill.max(border) + 0.05) / (fill.min(border) + 0.05);
+        assert!(
+            contrast >= 3.0,
+            "active page focus contrast {contrast:.2}:1"
+        );
         native_key(&ui, &SharedString::from(activate));
         paint(&adapter);
         assert!(ui.get_input_focused());

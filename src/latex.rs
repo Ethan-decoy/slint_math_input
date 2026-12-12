@@ -1,32 +1,55 @@
 use crate::{
     Accent, Alphabet, Error, MatrixStyle, catalog,
-    model::{LARGE_OPERATORS, LimitPlacement, MAX_BYTES, MAX_DEPTH, MAX_NODES, Node, Row, SYMBOLS},
+    model::{
+        LargeOperator, LimitPlacement, MAX_BYTES, MAX_DEPTH, MAX_NODES, Node, Row, named_symbol,
+        symbol_command,
+    },
 };
 
+impl LimitPlacement {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Automatic => "",
+            Self::AboveBelow => "\\limits",
+            Self::Side => "\\nolimits",
+        }
+    }
+}
+
 pub(crate) fn export(row: &Row, strict: bool) -> Result<String, Error> {
-    if strict && row.nodes.is_empty() {
+    export_nodes(&row.nodes, strict)
+}
+
+pub(crate) fn export_nodes(nodes: &[Node], strict: bool) -> Result<String, Error> {
+    if strict && nodes.is_empty() {
         return Err(Error::new(
             "The expression contains an empty slot; save a draft to preserve incomplete input",
         ));
     }
     let mut out = String::new();
-    for node in &row.nodes {
+    for node in nodes {
         match node {
             Node::Symbol { text } => {
                 if text == "′" || text == "″" {
                     out.push_str(if text == "′" { "'" } else { "''" });
                     continue;
                 }
-                if let Some((command, _)) = SYMBOLS.iter().find(|(_, symbol)| symbol == text) {
-                    out.push_str(&format!("\\{command} "));
+                if let Some(command) = symbol_command(text) {
+                    out.push('\\');
+                    out.push_str(command);
+                    out.push(' ');
                 } else {
                     match text.as_str() {
                         "−" => out.push('-'),
                         " " => out.push_str("\\, "),
                         "\\" => out.push_str("\\backslash "),
-                        "#" | "%" | "&" | "$" | "{" | "}" | "_" | "^" => {
+                        "#" | "%" | "&" | "$" | "{" | "}" | "_" | "^" | " " => {
                             out.push('\\');
                             out.push_str(text);
+                        }
+                        // Raw whitespace between math atoms is ignored on import.
+                        space if space.starts_with(char::is_whitespace) => {
+                            out.push_str(&format!("\\text{{{space}}}"));
                         }
                         _ => out.push_str(text),
                     }
@@ -111,7 +134,13 @@ pub(crate) fn export(row: &Row, strict: bool) -> Result<String, Error> {
                 sup,
             } => {
                 let contents = export(base, strict)?;
-                if base.nodes.len() != 1
+                // Editing an operator's name can turn it into an arbitrary row.
+                // TeX still needs an operator atom before a placement modifier.
+                if *placement != LimitPlacement::Automatic
+                    && !matches!(base.nodes.as_slice(), [Node::Function { .. }])
+                {
+                    out.push_str(&format!("\\mathop{{{contents}}}"));
+                } else if base.nodes.len() != 1
                     || matches!(
                         base.nodes.first(),
                         Some(Node::Script { .. } | Node::Large { .. })
@@ -121,10 +150,10 @@ pub(crate) fn export(row: &Row, strict: bool) -> Result<String, Error> {
                 } else {
                     out.push_str(&contents);
                 }
-                match placement {
-                    LimitPlacement::Automatic => {}
-                    LimitPlacement::AboveBelow => out.push_str("\\limits"),
-                    LimitPlacement::Side => out.push_str("\\nolimits"),
+                out.push_str(placement.command());
+                // Without a script marker, the next letter would extend the command.
+                if sub.is_none() && sup.is_none() && *placement != LimitPlacement::Automatic {
+                    out.push(' ');
                 }
                 if let Some(sub) = sub {
                     out.push_str(&format!("_{{{}}}", export(sub, strict)?));
@@ -182,17 +211,10 @@ pub(crate) fn export(row: &Row, strict: bool) -> Result<String, Error> {
                 lower,
                 upper,
             } => {
-                let name = LARGE_OPERATORS
-                    .iter()
-                    .find(|(_, value)| value == symbol)
-                    .expect("validated large operator")
-                    .0;
-                out.push_str(&format!("\\{name}"));
-                match placement {
-                    LimitPlacement::Automatic => {}
-                    LimitPlacement::AboveBelow => out.push_str("\\limits"),
-                    LimitPlacement::Side => out.push_str("\\nolimits"),
-                }
+                let op = LargeOperator::by_symbol(*symbol).expect("validated large operator");
+                out.push('\\');
+                out.push_str(op.command);
+                out.push_str(placement.command());
                 if let Some(lower) = lower {
                     out.push_str(&format!("_{{{}}}", export(lower, strict)?));
                 }
@@ -219,7 +241,11 @@ pub(crate) fn export(row: &Row, strict: bool) -> Result<String, Error> {
             }
         }
     }
-    Ok(out.trim_end().to_owned())
+    // Drop a command separator, but keep a final explicit control space.
+    if out.ends_with(' ') && !out.ends_with("\\ ") {
+        out.pop();
+    }
+    Ok(out)
 }
 
 pub(crate) fn has_explicit_markup(source: &str) -> bool {
@@ -233,7 +259,11 @@ pub(crate) fn parse(source: &str) -> Result<(Row, u64), Error> {
     if source.len() > MAX_BYTES {
         return Err(Error::new("LaTeX size limit exceeded"));
     }
-    let mut input = source.trim();
+    // The row parser skips whitespace and preserves an escaped trailing space.
+    let mut input = source.trim_start();
+    if input.starts_with('$') {
+        input = input.trim_end();
+    }
     if input.starts_with("$$") && input.ends_with("$$") && input.len() >= 4 {
         input = &input[2..input.len() - 2];
     } else if input.starts_with('$') && input.ends_with('$') && input.len() >= 2 {
@@ -293,6 +323,15 @@ impl Parser<'_> {
             .strip_prefix(command)
             .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_alphabetic()))
     }
+    fn take_placement(&mut self) -> Option<LimitPlacement> {
+        for placement in [LimitPlacement::AboveBelow, LimitPlacement::Side] {
+            if self.starts_command(placement.command()) {
+                self.pos += placement.command().len();
+                return Some(placement);
+            }
+        }
+        None
+    }
     fn peek(&self) -> Option<char> {
         self.remaining().chars().next()
     }
@@ -310,9 +349,7 @@ impl Parser<'_> {
         Error::at(message, self.pos + self.base)
     }
     fn make_row(&mut self, nodes: Vec<Node>) -> Row {
-        let id = self.next_id;
-        self.next_id += 1;
-        Row { id, nodes }
+        Row::allocate(&mut self.next_id, nodes)
     }
     fn stops(&self, stop: Stop) -> bool {
         match stop {
@@ -338,71 +375,65 @@ impl Parser<'_> {
             Stop::Stack => self.peek() == Some('}') || self.remaining().starts_with("\\\\"),
         }
     }
-    fn row(&mut self, stop: Stop) -> Result<Row, Error> {
+    fn enter_row(&mut self) -> Result<(), Error> {
         self.depth += 1;
         if self.depth > MAX_DEPTH + 1 {
             return Err(self.error("LaTeX nesting limit exceeded"));
         }
+        Ok(())
+    }
+    // Count actual atoms and newly constructed script wrappers. Braces and
+    // modifiers that only fill an existing node do not increase document size.
+    fn count_node(&mut self) -> Result<(), Error> {
+        self.count += 1;
+        if self.count > MAX_NODES {
+            return Err(self.error("LaTeX node limit exceeded"));
+        }
+        Ok(())
+    }
+    fn row(&mut self, stop: Stop) -> Result<Row, Error> {
+        self.enter_row()?;
         let mut row = self.make_row(vec![]);
         loop {
             self.space();
             if self.peek().is_none() || self.stops(stop) {
                 break;
             }
-            self.count += 1;
-            if self.count > MAX_NODES {
-                return Err(self.error("LaTeX node limit exceeded"));
+            if self.peek() == Some('\\') {
+                if let Some(style) = ["\\displaystyle", "\\textstyle", "\\scriptstyle"]
+                    .into_iter()
+                    .find(|command| self.starts_command(command))
+                {
+                    self.pos += style.len();
+                    continue;
+                }
+                if let Some(placement) = self.take_placement() {
+                    match row.nodes.last_mut() {
+                        Some(
+                            Node::Script {
+                                placement: current, ..
+                            }
+                            | Node::Large {
+                                placement: current, ..
+                            },
+                        ) => *current = placement,
+                        Some(Node::Function { .. }) => {
+                            self.count_node()?;
+                            let operator = row.nodes.pop().expect("operator");
+                            let base = self.make_row(vec![operator]);
+                            row.nodes.push(Node::Script {
+                                placement,
+                                base,
+                                sub: None,
+                                sup: None,
+                            });
+                        }
+                        _ => return Err(self.error("Limit placement requires an operator")),
+                    }
+                    continue;
+                }
             }
             match self.peek().expect("nonempty input") {
-                '\\' if [
-                    "\\displaystyle",
-                    "\\textstyle",
-                    "\\scriptstyle",
-                    "\\limits",
-                    "\\nolimits",
-                ]
-                .iter()
-                .any(|command| {
-                    self.remaining()
-                        .strip_prefix(command)
-                        .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_alphabetic()))
-                }) =>
-                {
-                    let modifier_start = self.pos;
-                    self.bump();
-                    while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
-                        self.bump();
-                    }
-                    let modifier = &self.input[modifier_start..self.pos];
-                    if matches!(modifier, "\\limits" | "\\nolimits") {
-                        let placement = if modifier == "\\limits" {
-                            LimitPlacement::AboveBelow
-                        } else {
-                            LimitPlacement::Side
-                        };
-                        match row.nodes.last_mut() {
-                            Some(
-                                Node::Script {
-                                    placement: current, ..
-                                }
-                                | Node::Large {
-                                    placement: current, ..
-                                },
-                            ) => *current = placement,
-                            Some(Node::Function { .. }) => {
-                                let operator = row.nodes.pop().expect("operator");
-                                let base = self.make_row(vec![operator]);
-                                row.nodes.push(Node::Script {
-                                    placement,
-                                    base,
-                                    sub: None,
-                                    sup: None,
-                                });
-                            }
-                            _ => return Err(self.error("Limit placement requires an operator")),
-                        }
-                    }
-                }
                 '^' | '_' => {
                     let upper = self.bump() == Some('^');
                     let argument = self.argument()?;
@@ -430,6 +461,7 @@ impl Parser<'_> {
                             *slot = Some(argument);
                         }
                         _ => {
+                            self.count_node()?;
                             let base_node = row.nodes.pop().expect("script base");
                             let base = self.make_row(vec![base_node]);
                             row.nodes.push(if upper {
@@ -456,6 +488,7 @@ impl Parser<'_> {
                     self.expect('}')?;
                     self.space();
                     if matches!(self.peek(), Some('^' | '_')) {
+                        self.count_node()?;
                         row.nodes.push(Node::Script {
                             placement: Default::default(),
                             base: grouped,
@@ -486,10 +519,14 @@ impl Parser<'_> {
             let row = self.row(Stop::Character('}'))?;
             self.expect('}')?;
             Ok(row)
-        } else if self.peek().is_none() {
+        } else if matches!(self.peek(), None | Some('}' | ')' | ']' | '&')) {
             Err(self.error("Missing LaTeX argument"))
         } else {
+            // A single unbraced atom still creates a child row and can itself
+            // take arguments, as in \sqrt\frac12.
+            self.enter_row()?;
             let node = self.atom()?;
+            self.depth -= 1;
             Ok(self.make_row(vec![node]))
         }
     }
@@ -511,29 +548,34 @@ impl Parser<'_> {
                     }
                     text.push(ch);
                 }
-                '\\' => {
-                    if let Some((command, literal)) = [
-                        ("backslash ", '\\'),
-                        ("textbackslash ", '\\'),
-                        ("textasciicircum ", '^'),
-                        ("textasciitilde ", '~'),
-                    ]
-                    .into_iter()
-                    .find(|(command, _)| self.remaining().starts_with(command))
-                    {
-                        self.pos += command.len();
-                        text.push(literal);
-                    } else {
-                        text.push(
-                            self.bump()
-                                .ok_or_else(|| self.error("Incomplete text escape"))?,
-                        );
-                    }
-                }
+                '\\' => text.push(self.raw_escape()?),
                 _ => text.push(ch),
             }
         }
         Err(self.error("Unclosed text argument"))
+    }
+    fn raw_escape(&mut self) -> Result<char, Error> {
+        let offset = self.base + self.pos - 1;
+        for (command, literal) in [
+            ("backslash", '\\'),
+            ("textbackslash", '\\'),
+            ("textasciicircum", '^'),
+            ("textasciitilde", '~'),
+        ] {
+            if self.starts_command(command) {
+                self.pos += command.len();
+                // Export inserts one separator. Any further spaces are literal.
+                if self.peek() == Some(' ') {
+                    self.bump();
+                }
+                return Ok(literal);
+            }
+        }
+        match self.bump() {
+            Some(ch @ ('\\' | '{' | '}' | '#' | '%' | '&' | '$' | '_' | '^' | '~' | ' ')) => Ok(ch),
+            Some(_) => Err(Error::at("Unsupported escape in LaTeX argument", offset)),
+            None => Err(Error::at("Incomplete text escape", offset)),
+        }
     }
     fn delimiter(&mut self) -> Result<char, Error> {
         self.space();
@@ -625,6 +667,7 @@ impl Parser<'_> {
         })
     }
     fn atom(&mut self) -> Result<Node, Error> {
+        self.count_node()?;
         let ch = self.bump().ok_or_else(|| self.error("Expected an atom"))?;
         match ch {
             '(' | '[' | '|' | '⌊' | '⌈' | '⟨' | '‖' => self.group(ch, false),
@@ -680,12 +723,12 @@ impl Parser<'_> {
             "overset" | "underset" | "stackrel" => {
                 let annotation = self.argument()?;
                 let base = self.argument()?;
-                let over = command != "underset";
-                Ok(Node::Stacked {
-                    base,
-                    over: over.then(|| annotation.clone()),
-                    under: (!over).then_some(annotation),
-                })
+                let (over, under) = if command == "underset" {
+                    (None, Some(annotation))
+                } else {
+                    (Some(annotation), None)
+                };
+                Ok(Node::Stacked { base, over, under })
             }
             "lfloor" | "lceil" | "langle" | "lVert" | "lvert" => {
                 let open = match command.as_str() {
@@ -794,6 +837,22 @@ impl Parser<'_> {
             "text" | "mathrm" => Ok(Node::Text {
                 text: self.raw_argument()?,
             }),
+            "mathop" => {
+                self.space();
+                self.expect('{')?;
+                let base = self.row(Stop::Character('}'))?;
+                self.expect('}')?;
+                self.space();
+                let placement = self
+                    .take_placement()
+                    .ok_or_else(|| self.error("Expected \\limits or \\nolimits after \\mathop"))?;
+                Ok(Node::Script {
+                    placement,
+                    base,
+                    sub: None,
+                    sup: None,
+                })
+            }
             "operatorname" => {
                 let limits = self.peek() == Some('*');
                 if limits {
@@ -804,6 +863,7 @@ impl Parser<'_> {
                     return Err(self.error("Operator names must contain letters"));
                 }
                 if limits {
+                    self.count_node()?;
                     let base = self.make_row(vec![Node::Function { name }]);
                     Ok(Node::Script {
                         placement: LimitPlacement::AboveBelow,
@@ -815,16 +875,6 @@ impl Parser<'_> {
                     Ok(Node::Function { name })
                 }
             }
-            _ if LARGE_OPERATORS.iter().any(|(name, _)| *name == command) => Ok(Node::Large {
-                placement: Default::default(),
-                symbol: LARGE_OPERATORS
-                    .iter()
-                    .find(|(name, _)| *name == command)
-                    .expect("matched operator")
-                    .1,
-                lower: None,
-                upper: None,
-            }),
             "begin" => {
                 let name = self.raw_argument()?;
                 let style = match name.as_str() {
@@ -873,8 +923,16 @@ impl Parser<'_> {
             }
             "backslash" => Ok(Node::symbol("\\")),
             _ => {
-                if let Some((_, value)) = SYMBOLS.iter().find(|(name, _)| *name == command) {
-                    return Ok(Node::symbol(*value));
+                if let Some(op) = LargeOperator::ALL.iter().find(|op| op.command == command) {
+                    return Ok(Node::Large {
+                        placement: Default::default(),
+                        symbol: op.symbol,
+                        lower: None,
+                        upper: None,
+                    });
+                }
+                if let Some(value) = named_symbol(&command) {
+                    return Ok(Node::symbol(value));
                 }
                 if catalog::STANDARD_FUNCTIONS.contains(&command.as_str())
                     || catalog::function_names().any(|name| name == command)

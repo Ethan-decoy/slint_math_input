@@ -1,12 +1,16 @@
 use crate::{
     Accent, Alphabet, Error, Layout, MatrixStyle, Rendered, catalog, latex,
-    model::{MAX_BYTES, MAX_DRAFT_BYTES, Node, PendingDelimiter, Row, SYMBOLS},
+    model::{MAX_BYTES, Node, PendingDelimiter, Row},
 };
 use serde::{Deserialize, Serialize};
-use std::ops::Range;
 
+mod draft;
 mod fields;
+mod selection;
+mod speech;
 mod structured_input;
+mod templates;
+mod typing;
 
 /// A stable row identifier and a boundary between its atoms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,13 +200,6 @@ impl State {
         })
     }
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Draft {
-    version: u32,
-    state: State,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingShortcut {
     LogBase { row: u64, explicit: bool },
@@ -213,6 +210,7 @@ enum PendingShortcut {
 struct TypingState {
     pending: Option<PendingShortcut>,
     barrier: Option<Position>,
+    continuation: Option<typing::Continuation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -322,14 +320,7 @@ impl Editor {
     pub fn copy_latex(&self) -> String {
         if let Some((id, start, end)) = self.selection_range() {
             let row = self.row(id);
-            latex::export(
-                &Row {
-                    id,
-                    nodes: row.nodes[start..end].to_vec(),
-                },
-                false,
-            )
-            .expect("permissive export")
+            latex::export_nodes(&row.nodes[start..end], false).expect("permissive export")
         } else {
             self.latex_preview()
         }
@@ -378,8 +369,11 @@ impl Editor {
         Ok(())
     }
     /// Paste supported LaTeX or ordinary mathematical text at the selection.
-    /// Parse errors preserve the existing expression and selection.
+    /// ASCII whitespace alone and parse errors leave the expression and selection intact.
     pub fn paste(&mut self, source: &str) -> Result<(), Error> {
+        if source.trim_ascii().is_empty() {
+            return Ok(());
+        }
         if latex::has_explicit_markup(source) {
             self.paste_latex(source)
         } else {
@@ -407,209 +401,6 @@ impl Editor {
         self.typing = TypingState::default();
         self.push_undo(before);
         Ok(())
-    }
-    /// Serialize a versioned draft, preserving holes, cursor, and selection.
-    /// Drafts with pending template delimiters use version 2. Other drafts use version 1.
-    /// Undo history is session-local and is deliberately not persisted.
-    pub fn draft(&self) -> Result<String, Error> {
-        let draft = Draft {
-            version: if self.state.root.has_pending_delimiters() {
-                2
-            } else {
-                1
-            },
-            state: self.state.clone(),
-        };
-        let mut bytes = Vec::new();
-        let mut serializer = serde_json::Serializer::new(&mut bytes);
-        draft
-            .serialize(serde_stacker::Serializer::new(&mut serializer))
-            .map_err(|e| Error::new(e.to_string()))?;
-        Ok(String::from_utf8(bytes).expect("JSON serializer emits UTF-8"))
-    }
-    /// Load a validated draft. Unknown versions and malformed structures are rejected.
-    pub fn from_draft(source: &str) -> Result<Self, Error> {
-        if source.len() > MAX_DRAFT_BYTES {
-            return Err(Error::new("Draft size limit exceeded"));
-        }
-        // Bound JSON nesting before using a growing serde stack. Valid formula
-        // depth 64 can exceed serde_json's default 128 JSON-container limit.
-        let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-        for (offset, byte) in source.bytes().enumerate() {
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    quoted = false;
-                }
-            } else {
-                match byte {
-                    b'"' => quoted = true,
-                    b'{' | b'[' => {
-                        depth += 1;
-                        if depth > 512 {
-                            return Err(Error::at("Draft JSON nesting limit exceeded", offset));
-                        }
-                    }
-                    b'}' | b']' => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(source);
-        deserializer.disable_recursion_limit();
-        let draft = Draft::deserialize(serde_stacker::Deserializer::new(&mut deserializer))
-            .map_err(|e| Error::new(format!("Invalid draft: {e}")))?;
-        deserializer
-            .end()
-            .map_err(|e| Error::new(format!("Invalid draft: {e}")))?;
-        if !matches!(draft.version, 1 | 2) {
-            return Err(Error::new("Unsupported draft version"));
-        }
-        let editor = Self {
-            state: draft.state,
-            ..Self::new()
-        };
-        editor.validate()?;
-        if draft.version == 1 && editor.state.root.has_pending_delimiters() {
-            return Err(Error::new("Pending delimiters require draft version 2"));
-        }
-        Ok(editor)
-    }
-    /// Restore a draft as an undoable edit, preserving this host's font size.
-    pub fn restore_draft(&mut self, source: &str) -> Result<(), Error> {
-        let incoming = Self::from_draft(source)?;
-        let before = self.snapshot();
-        self.state = incoming.state;
-        self.typing = TypingState::default();
-        self.record_replacement(before);
-        self.preferred_x = None;
-        self.pointer_anchor = None;
-        Ok(())
-    }
-    /// Persist a draft with a same-directory temporary file and atomic replacement.
-    pub fn save_draft_to(&self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
-        crate::storage::save(path.as_ref(), &self.draft()?)
-    }
-    /// Load and validate a draft from a file without opening a UI.
-    pub fn load_draft_from(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
-        Self::from_draft(&crate::storage::load(path.as_ref())?)
-    }
-    /// A structural spoken summary for a host's accessibility label.
-    pub fn spoken_text(&self) -> String {
-        fn speak(row: &Row) -> String {
-            if row.nodes.is_empty() {
-                return "blank".into();
-            }
-            row.nodes
-                .iter()
-                .map(|node| match node {
-                    Node::Symbol { text } => match text.as_str() {
-                        "+" => "plus".into(),
-                        "−" => "minus".into(),
-                        "=" => "equals".into(),
-                        "·" | "×" => "times".into(),
-                        _ => text.clone(),
-                    },
-                    Node::Function { name } => name.clone(),
-                    Node::Text { text } => text.clone(),
-                    Node::Fraction {
-                        numerator,
-                        denominator,
-                    } => format!(
-                        "fraction numerator {} denominator {} end fraction",
-                        speak(numerator),
-                        speak(denominator)
-                    ),
-                    Node::Binomial { upper, lower } => format!(
-                        "binomial upper {} lower {} end binomial",
-                        speak(upper),
-                        speak(lower)
-                    ),
-                    Node::Accent { accent, body } => {
-                        format!("{accent:?} {} end accent", speak(body))
-                    }
-                    Node::Styled { alphabet, body } => {
-                        format!("{alphabet:?} {} end alphabet", speak(body))
-                    }
-                    Node::Stacked { base, over, under } => format!(
-                        "{} {} {}",
-                        speak(base),
-                        over.as_ref()
-                            .map(|r| format!("above {}", speak(r)))
-                            .unwrap_or_default(),
-                        under
-                            .as_ref()
-                            .map(|r| format!("below {}", speak(r)))
-                            .unwrap_or_default()
-                    ),
-                    Node::Root { index, body } => format!(
-                        "{}root {} end root",
-                        index
-                            .as_ref()
-                            .map(|r| format!("degree {} ", speak(r)))
-                            .unwrap_or_default(),
-                        speak(body)
-                    ),
-                    Node::Script {
-                        placement: _,
-                        base,
-                        sub,
-                        sup,
-                    } => format!(
-                        "{}{}{}",
-                        speak(base),
-                        sub.as_ref()
-                            .map(|r| format!(" subscript {} end subscript", speak(r)))
-                            .unwrap_or_default(),
-                        sup.as_ref()
-                            .map(|r| format!(" superscript {} end superscript", speak(r)))
-                            .unwrap_or_default()
-                    ),
-                    Node::Group {
-                        open,
-                        close,
-                        body,
-                        closed,
-                        ghost_open,
-                        ..
-                    } => format!(
-                        "{}open {open} {} {}close {close}",
-                        if *ghost_open { "ghost " } else { "" },
-                        speak(body),
-                        if *closed { "" } else { "ghost " }
-                    ),
-                    Node::Large {
-                        placement: _,
-                        symbol,
-                        lower,
-                        upper,
-                    } => format!(
-                        "{symbol} lower bound {} upper bound {}",
-                        lower.as_ref().map(speak).unwrap_or_else(|| "none".into()),
-                        upper.as_ref().map(speak).unwrap_or_else(|| "none".into())
-                    ),
-                    Node::Matrix { cells, style } => format!(
-                        "{style:?} matrix {} rows {} columns {} end matrix",
-                        cells.len(),
-                        cells[0].len(),
-                        cells
-                            .iter()
-                            .map(|row| row
-                                .iter()
-                                .map(speak)
-                                .collect::<Vec<_>>()
-                                .join(" next cell "))
-                            .collect::<Vec<_>>()
-                            .join(" next row ")
-                    ),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        }
-        speak(&self.state.root)
     }
     /// Build the shared mathematical geometry in logical pixels.
     pub fn layout(&self) -> Layout {
@@ -670,7 +461,25 @@ impl Editor {
             self.pointer_anchor = None;
             return Ok(());
         }
-        let vertical_move = matches!(action, Action::Move(Direction::Up | Direction::Down, _));
+        // These commands only move validated positions. They never change
+        // the tree or consume redo history. NextField and Escape can commit
+        // delimiters, so they still use the transactional path below.
+        if matches!(
+            action,
+            Action::Move(..)
+                | Action::Home(_)
+                | Action::End(_)
+                | Action::RootHome(_)
+                | Action::RootEnd(_)
+                | Action::SelectAll
+        ) {
+            self.pointer_anchor = None;
+            self.typing = TypingState::default();
+            if !matches!(action, Action::Move(Direction::Up | Direction::Down, _)) {
+                self.preferred_x = None;
+            }
+            return self.apply_inner(action, source);
+        }
         let preferred_x = self.preferred_x;
         let before = self.snapshot();
         let is_insert = matches!(action, Action::Insert(_));
@@ -695,10 +504,7 @@ impl Editor {
             self.preferred_x = preferred_x;
             return Err(error);
         }
-        // Only consecutive vertical moves reuse the remembered horizontal target.
-        if !vertical_move {
-            self.preferred_x = None;
-        }
+        self.preferred_x = None;
         self.pointer_anchor = None;
         if replaces_selection {
             self.record_replacement(before);
@@ -760,9 +566,7 @@ impl Editor {
             .expect("validated row")
     }
     fn new_row(&mut self, nodes: Vec<Node>) -> Row {
-        let id = self.state.next_id;
-        self.state.next_id += 1;
-        Row { id, nodes }
+        Row::allocate(&mut self.state.next_id, nodes)
     }
     fn splice(&mut self, nodes: Vec<Node>) {
         let at = self.state.cursor.offset;
@@ -770,93 +574,6 @@ impl Editor {
         self.current_mut().nodes.splice(at..at, nodes);
         self.state.cursor.offset += length;
         self.state.anchor = None;
-    }
-    pub(crate) fn selection_range(&self) -> Option<(u64, usize, usize)> {
-        let a = self.state.anchor?;
-        let b = self.state.cursor;
-        if a == b {
-            return None;
-        }
-        let a_path = self.state.root.ancestry(a.row);
-        let b_path = self.state.root.ancestry(b.row);
-        let common = *a_path.iter().find(|id| b_path.contains(id))?;
-        let project = |p: Position| {
-            if p.row == common {
-                return (p.offset, p.offset);
-            }
-            let mut id = p.row;
-            loop {
-                let (parent, index) = self.state.root.parent(id).expect("common ancestor");
-                if parent == common {
-                    return (index, index + 1);
-                }
-                id = parent;
-            }
-        };
-        let (a0, a1) = project(a);
-        let (b0, b1) = project(b);
-        Some((common, a0.min(b0), a1.max(b1)))
-    }
-    fn take_selection(&mut self, capture_operand: bool) -> Option<Vec<Node>> {
-        let (id, start, end) = self.selection_range()?;
-        let start = if capture_operand {
-            self.row(id).start_before_log_argument(start)
-        } else {
-            start
-        };
-        Some(self.take_range(id, start..end))
-    }
-    fn take_range(&mut self, row: u64, range: Range<usize>) -> Vec<Node> {
-        let offset = range.start;
-        let nodes = self
-            .state
-            .root
-            .find_mut(row)
-            .expect("edited row")
-            .take_edit_range(range);
-        self.move_to(Position { row, offset }, false);
-        nodes
-    }
-    fn remove_selection(&mut self) -> bool {
-        self.take_selection(false).is_some()
-    }
-    fn move_to(&mut self, position: Position, extend: bool) {
-        if extend {
-            self.state.anchor.get_or_insert(self.state.cursor);
-        } else {
-            self.state.anchor = None;
-        }
-        self.state.cursor = position;
-        if extend
-            && let Some(anchor) = self.state.anchor
-            && anchor.row != position.row
-            && let Some((row, start, end)) = self.selection_range()
-        {
-            fn order(row: &Row, position: Position) -> Option<Vec<usize>> {
-                if row.id == position.row {
-                    return Some(vec![position.offset * 2]);
-                }
-                for (node_index, node) in row.nodes.iter().enumerate() {
-                    for (child_index, child) in node.children().enumerate() {
-                        if let Some(mut suffix) = order(child, position) {
-                            let mut path = vec![node_index * 2 + 1, child_index];
-                            path.append(&mut suffix);
-                            return Some(path);
-                        }
-                    }
-                }
-                None
-            }
-            let forward = order(&self.state.root, anchor) < order(&self.state.root, position);
-            self.state.anchor = Some(Position {
-                row,
-                offset: if forward { start } else { end },
-            });
-            self.state.cursor = Position {
-                row,
-                offset: if forward { end } else { start },
-            };
-        }
     }
     fn apply_inner(&mut self, action: Action, source: InputSource) -> Result<(), Error> {
         match action {
@@ -886,10 +603,21 @@ impl Editor {
                 // edit. The enclosing action commits one history snapshot.
                 let record_literal = source == InputSource::Typing && characters == 1;
                 let mut has_pending = self.state.root.has_pending_delimiters();
-                for ch in text.chars() {
+                let mut spare_depth = 0u64;
+                for (index, ch) in text.chars().enumerate() {
+                    let previous_id = self.state.next_id;
                     self.type_char(ch, record_literal, &mut has_pending)?;
                     if has_pending {
                         has_pending = self.state.reconcile_delimiters();
+                    }
+                    // Bound nesting before the next key walks the tree. Each new
+                    // level needs a row. Shortcut extensions can also release rows.
+                    if index + 1 < characters && self.state.next_id > previous_id {
+                        let added = self.state.next_id - previous_id;
+                        spare_depth = match spare_depth.checked_sub(added) {
+                            Some(left) => left,
+                            None => self.remaining_typing_depth()?,
+                        };
                     }
                 }
             }
@@ -991,206 +719,6 @@ impl Editor {
             Action::Undo | Action::Redo => unreachable!(),
         }
         Ok(())
-    }
-    fn type_char(
-        &mut self,
-        ch: char,
-        record_literal: bool,
-        has_pending_delimiters: &mut bool,
-    ) -> Result<(), Error> {
-        // A separator applies to the current run of letters. A delimiter can
-        // move that run into a different row, making its old offset meaningless.
-        if !ch.is_ascii_alphabetic() {
-            self.typing.barrier = None;
-        }
-        let pending = self.typing.pending.take();
-        if self.structured_typing && self.log_input(ch, pending)? {
-            return Ok(());
-        }
-        match ch {
-            '/' => return self.template(Template::Fraction),
-            '^' => return self.template(Template::Power),
-            '_' => return self.template(Template::Subscript),
-            '(' | '[' | '{' | '⌊' | '⌈' | '⟨' => {
-                if ch == '('
-                    && self.structured_typing
-                    && pending == Some(PendingShortcut::Radicand(self.state.cursor.row))
-                    && self.current().nodes.is_empty()
-                    && !self.has_selection()
-                {
-                    *has_pending_delimiters = true;
-                    return self.open_root_call();
-                }
-                if self.fill_opening(ch) {
-                    return Ok(());
-                }
-                return self.template(match ch {
-                    '(' => Template::Parentheses,
-                    '[' => Template::Brackets,
-                    '⌊' => Template::Floor,
-                    '⌈' => Template::Ceiling,
-                    '⟨' => Template::Angle,
-                    _ => Template::Braces,
-                });
-            }
-            '|' | '‖' => {
-                if self.close_group(ch) {
-                    return Ok(());
-                }
-                return self.template(if ch == '|' {
-                    Template::Absolute
-                } else {
-                    Template::Norm
-                });
-            }
-            ')' | ']' | '}' | '⌋' | '⌉' | '⟩' => {
-                if self.close_group(ch) {
-                    return Ok(());
-                }
-                self.open_from_right(ch);
-                return Ok(());
-            }
-            ' ' => {
-                if self.structured_typing {
-                    self.exit_scope(Direction::Right)?;
-                } else {
-                    self.move_direction(Direction::Right, false);
-                }
-                if self.structured_typing {
-                    self.typing.barrier = Some(self.state.cursor);
-                }
-                return Ok(());
-            }
-            '√' => return self.type_root_shortcut(),
-            _ => {}
-        }
-        self.remove_selection();
-        let value = match ch {
-            '*' => '·',
-            '-' => '−',
-            '\'' => '′',
-            _ => ch,
-        };
-        let at = self.state.cursor.offset;
-        if value == '>' && at > 0 && self.current().nodes[at - 1].text() == Some("−") {
-            self.current_mut().nodes[at - 1] = Node::symbol("→");
-            return Ok(());
-        }
-        if value == '=' && at > 0 {
-            let prior = self.current().nodes[at - 1].text().unwrap_or("");
-            let replacement = match prior {
-                "<" => Some("≤"),
-                ">" => Some("≥"),
-                "!" => Some("≠"),
-                _ => None,
-            };
-            if let Some(text) = replacement {
-                self.current_mut().nodes[at - 1] = Node::symbol(text);
-                return Ok(());
-            }
-        }
-        self.splice(vec![Node::symbol(value.to_string())]);
-        let explicit_alphabet =
-            self.state
-                .root
-                .parent(self.state.cursor.row)
-                .is_some_and(|(parent, index)| {
-                    matches!(self.row(parent).nodes[index], Node::Styled { .. })
-                });
-        if ch.is_ascii_alphabetic() && !explicit_alphabet {
-            *has_pending_delimiters |= self.auto_command(record_literal)?;
-        }
-        Ok(())
-    }
-    fn auto_command(&mut self, record_literal: bool) -> Result<bool, Error> {
-        fn letters(node: &Node) -> Option<&str> {
-            match node {
-                Node::Function { name } => Some(name),
-                Node::Symbol { text } if text.chars().all(|c| c.is_ascii_alphabetic()) => {
-                    Some(text)
-                }
-                _ => None,
-            }
-        }
-        let end = self.state.cursor.offset;
-        let mut start = end;
-        while start > 0
-            && letters(&self.current().nodes[start - 1]).is_some()
-            && self.typing.barrier.is_none_or(|barrier| {
-                barrier.row != self.state.cursor.row || start > barrier.offset
-            })
-        {
-            start -= 1;
-        }
-        let mut word = String::new();
-        let mut boundaries = vec![];
-        for index in start..end {
-            boundaries.push((word.len(), index));
-            word.push_str(letters(&self.current().nodes[index]).expect("letter token"));
-        }
-        let boundary = |name: &str| {
-            word.strip_suffix(name).and_then(|prefix| {
-                boundaries
-                    .iter()
-                    .find(|(offset, _)| *offset == prefix.len())
-                    .map(|(_, index)| *index)
-            })
-        };
-        let symbol = SYMBOLS
-            .iter()
-            .filter(|(name, _)| {
-                (name.len() >= 3 || matches!(*name, "pi" | "mu" | "nu" | "xi"))
-                    && boundary(name).is_some()
-            })
-            .max_by_key(|(name, _)| name.len());
-        let structural = boundaries
-            .iter()
-            .map(|(byte, _)| &word[*byte..])
-            .filter(|name| catalog::typing_template(name).is_some())
-            .max_by_key(|name| name.len());
-        let function = catalog::function_names()
-            .filter(|name| boundary(name).is_some())
-            .max_by_key(|name| name.len());
-        let symbol_len = symbol.map_or(0, |(name, _)| name.len());
-        let structural_len = structural.map_or(0, str::len);
-        let function_len = function.map_or(0, str::len);
-        let Some(name) = symbol
-            .map(|(name, _)| *name)
-            .filter(|_| symbol_len >= structural_len && symbol_len >= function_len)
-            .or_else(|| structural.filter(|_| structural_len >= function_len))
-            .or(function)
-        else {
-            return Ok(false);
-        };
-        let mut from = boundary(name).expect("matched token boundary");
-        if self.structured_typing && record_literal {
-            self.shortcut_source = Some(self.snapshot());
-        }
-        if from > 0 && self.current().nodes[from - 1].text() == Some("\\") {
-            from -= 1;
-        }
-        self.current_mut().nodes.drain(from..end);
-        self.state.cursor.offset = from;
-        if symbol.is_some_and(|(command, _)| *command == name) {
-            self.splice(vec![Node::symbol(symbol.expect("matched symbol").1)]);
-        } else if structural == Some(name) {
-            match catalog::typing_template(name).expect("matched structural shortcut") {
-                Template::Root => self.type_root_shortcut()?,
-                template => self.template(template)?,
-            }
-        } else if self.structured_typing && name == "log" {
-            self.template(Template::LogBase)?;
-            self.typing.pending = Some(PendingShortcut::LogBase {
-                row: self.state.cursor.row,
-                explicit: false,
-            });
-            return Ok(true);
-        } else if self.structured_typing && name == "lim" {
-            self.template(Template::Limit(name.into()))?;
-        } else {
-            self.splice(vec![Node::Function { name: name.into() }]);
-        }
-        Ok(false)
     }
     fn close_group(&mut self, close: char) -> bool {
         if self.has_selection() {
@@ -1336,403 +864,6 @@ impl Editor {
             body,
         }]);
     }
-    fn template(&mut self, template: Template) -> Result<(), Error> {
-        let selection = self.take_selection(!matches!(template, Template::Text(_)));
-        let has_selection = selection.is_some();
-        let selected = selection.unwrap_or_default();
-        let mut trailing = vec![];
-        let (node, target) = match template {
-            Template::Limit(ref name) => {
-                if !matches!(
-                    name.as_str(),
-                    "lim" | "limsup" | "liminf" | "sup" | "inf" | "max" | "min"
-                ) {
-                    return Err(Error::new("Unsupported limit operator"));
-                }
-                let base = self.new_row(vec![Node::Function { name: name.clone() }]);
-                let sub = self.new_row(vec![]);
-                let target = sub.id;
-                trailing = selected;
-                (
-                    Node::Script {
-                        placement: Default::default(),
-                        base,
-                        sub: Some(sub),
-                        sup: None,
-                    },
-                    target,
-                )
-            }
-            Template::LogBase => {
-                let base = self.new_row(vec![Node::Function { name: "log".into() }]);
-                let sub = self.new_row(vec![]);
-                let target = sub.id;
-                let body = self.new_row(selected);
-                let ghost_open = self.structured_typing && body.nodes.is_empty();
-                trailing = vec![Node::Group {
-                    open: '(',
-                    close: ')',
-                    body,
-                    closed: true,
-                    ghost_open,
-                    pending: ghost_open.then_some(PendingDelimiter::LogArgument(base.id)),
-                }];
-                (
-                    Node::Script {
-                        placement: Default::default(),
-                        base,
-                        sub: Some(sub),
-                        sup: None,
-                    },
-                    target,
-                )
-            }
-            Template::Derivative { partial, order } => {
-                if !(1..=16).contains(&order) {
-                    return Err(Error::new("Derivative order must be in 1..=16"));
-                }
-                let differential = if partial { "∂" } else { "d" };
-                let numerator_nodes = if order == 1 {
-                    vec![Node::symbol(differential)]
-                } else {
-                    let base = self.new_row(vec![Node::symbol(differential)]);
-                    let sup = self.new_row(
-                        order
-                            .to_string()
-                            .chars()
-                            .map(|c| Node::symbol(c.to_string()))
-                            .collect(),
-                    );
-                    vec![Node::Script {
-                        placement: Default::default(),
-                        base,
-                        sub: None,
-                        sup: Some(sup),
-                    }]
-                };
-                let numerator = self.new_row(numerator_nodes);
-                let mut denominator = vec![Node::symbol(differential)];
-                if order == 1 {
-                    denominator.push(Node::symbol("x"));
-                } else {
-                    let base = self.new_row(vec![Node::symbol("x")]);
-                    let sup = self.new_row(
-                        order
-                            .to_string()
-                            .chars()
-                            .map(|c| Node::symbol(c.to_string()))
-                            .collect(),
-                    );
-                    denominator.push(Node::Script {
-                        placement: Default::default(),
-                        base,
-                        sub: None,
-                        sup: Some(sup),
-                    });
-                }
-                let denominator = self.new_row(denominator);
-                self.splice(vec![Node::Fraction {
-                    numerator,
-                    denominator,
-                }]);
-                self.splice(selected);
-                return Ok(());
-            }
-            Template::Binomial => {
-                let upper = self.new_row(selected);
-                let lower = self.new_row(vec![]);
-                let target = if upper.nodes.is_empty() {
-                    upper.id
-                } else {
-                    lower.id
-                };
-                (Node::Binomial { upper, lower }, target)
-            }
-            Template::Accent(accent) => {
-                let body = self.new_row(selected);
-                let target = body.id;
-                (Node::Accent { accent, body }, target)
-            }
-            Template::Styled(alphabet) => {
-                let body = self.new_row(selected);
-                let target = body.id;
-                (Node::Styled { alphabet, body }, target)
-            }
-            Template::Overset | Template::Underset => {
-                let base = self.new_row(selected);
-                let annotation = self.new_row(vec![]);
-                let target = annotation.id;
-                let over = matches!(template, Template::Overset);
-                (
-                    Node::Stacked {
-                        base,
-                        over: over.then(|| annotation.clone()),
-                        under: (!over).then_some(annotation),
-                    },
-                    target,
-                )
-            }
-            Template::Fraction => {
-                let contents = if has_selection {
-                    selected
-                } else {
-                    let cursor = self.state.cursor;
-                    let mut start = cursor.offset;
-                    while start > 0 && !self.current().nodes[start - 1].is_boundary() {
-                        start -= 1;
-                    }
-                    self.take_range(cursor.row, start..cursor.offset)
-                };
-                let numerator = self.new_row(contents);
-                let denominator = self.new_row(vec![]);
-                let target = if numerator.nodes.is_empty() {
-                    numerator.id
-                } else {
-                    denominator.id
-                };
-                (
-                    Node::Fraction {
-                        numerator,
-                        denominator,
-                    },
-                    target,
-                )
-            }
-            Template::Square => {
-                let cursor = self.state.cursor;
-                let contents = if has_selection {
-                    selected
-                } else if let Some(start) = self.current().previous_operand_start(cursor.offset) {
-                    self.take_range(cursor.row, start..cursor.offset)
-                } else {
-                    return Ok(());
-                };
-                let base = self.new_row(contents);
-                let sup = self.new_row(vec![Node::symbol("2")]);
-                self.splice(vec![Node::Script {
-                    placement: Default::default(),
-                    base,
-                    sub: None,
-                    sup: Some(sup),
-                }]);
-                return Ok(());
-            }
-            Template::Power | Template::Subscript => {
-                let upper = matches!(template, Template::Power);
-                // Typed shortcuts and keypad templates share the same switch
-                // from the end of one script into the other on its original base.
-                if !has_selection
-                    && self.state.cursor.offset == self.current().nodes.len()
-                    && let Some((parent, index)) = self.state.root.parent(self.state.cursor.row)
-                    && let Node::Script { sub, sup, .. } = &self.row(parent).nodes[index]
-                    && (if upper { sub } else { sup })
-                        .as_ref()
-                        .is_some_and(|row| row.id == self.state.cursor.row)
-                {
-                    self.move_to(
-                        Position {
-                            row: parent,
-                            offset: index + 1,
-                        },
-                        false,
-                    );
-                }
-                let cursor = self.state.cursor;
-                let operand = self.current().previous_operand_start(cursor.offset);
-                if operand.is_none() && !has_selection {
-                    return Ok(());
-                }
-                if let Some(start) = operand {
-                    let new = self.new_row(vec![]);
-                    let candidate = &mut self.current_mut().nodes[start];
-                    if let Node::Script { sup, sub, .. } = candidate {
-                        let row = if upper { sup } else { sub };
-                        let active = row.get_or_insert(new);
-                        if has_selection {
-                            active.nodes.extend(selected);
-                        }
-                        self.state.cursor = Position {
-                            row: active.id,
-                            offset: active.nodes.len(),
-                        };
-                        return Ok(());
-                    }
-                    if let Node::Large {
-                        upper: high,
-                        lower: low,
-                        ..
-                    } = candidate
-                    {
-                        let active = if upper { high } else { low };
-                        let row = active.get_or_insert(new);
-                        if has_selection {
-                            row.nodes.extend(selected);
-                        }
-                        self.state.cursor = Position {
-                            row: row.id,
-                            offset: row.nodes.len(),
-                        };
-                        return Ok(());
-                    }
-                }
-                let base_nodes = operand
-                    .map(|start| self.take_range(cursor.row, start..cursor.offset))
-                    .unwrap_or_default();
-                let base = self.new_row(base_nodes);
-                let power = self.new_row(selected);
-                let target = power.id;
-                let node = if upper {
-                    Node::Script {
-                        placement: Default::default(),
-                        base,
-                        sub: None,
-                        sup: Some(power),
-                    }
-                } else {
-                    Node::Script {
-                        placement: Default::default(),
-                        base,
-                        sub: Some(power),
-                        sup: None,
-                    }
-                };
-                (node, target)
-            }
-            Template::Root | Template::IndexedRoot => {
-                let body = self.new_row(selected);
-                let index = matches!(template, Template::IndexedRoot).then(|| self.new_row(vec![]));
-                let target = index.as_ref().unwrap_or(&body).id;
-                (Node::Root { index, body }, target)
-            }
-            Template::Parentheses
-            | Template::Brackets
-            | Template::Braces
-            | Template::Absolute
-            | Template::Floor
-            | Template::Ceiling
-            | Template::Norm
-            | Template::Angle => {
-                let (open, close) = match template {
-                    Template::Brackets => ('[', ']'),
-                    Template::Braces => ('{', '}'),
-                    Template::Absolute => ('|', '|'),
-                    Template::Floor => ('⌊', '⌋'),
-                    Template::Ceiling => ('⌈', '⌉'),
-                    Template::Norm => ('‖', '‖'),
-                    Template::Angle => ('⟨', '⟩'),
-                    _ => ('(', ')'),
-                };
-                let contents = if has_selection {
-                    selected
-                } else {
-                    let at = self
-                        .current()
-                        .end_after_log_argument(self.state.cursor.offset);
-                    self.state.cursor.offset = at;
-                    self.current_mut().nodes.split_off(at)
-                };
-                let body = self.new_row(contents);
-                let target = body.id;
-                (
-                    Node::Group {
-                        open,
-                        close,
-                        body,
-                        closed: has_selection,
-                        ghost_open: false,
-                        pending: None,
-                    },
-                    target,
-                )
-            }
-            Template::Sum
-            | Template::Product
-            | Template::Integral
-            | Template::LargeOperator { .. } => {
-                let symbol = match template {
-                    Template::Sum => '∑',
-                    Template::Product => '∏',
-                    Template::LargeOperator { symbol, .. } => symbol,
-                    _ => '∫',
-                };
-                let lower = self.new_row(if symbol == '∫' {
-                    vec![]
-                } else {
-                    vec![Node::symbol("n"), Node::symbol("=")]
-                });
-                let upper = self.new_row(vec![]);
-                let target = lower.id;
-                trailing = selected;
-                let bounded = !matches!(template, Template::LargeOperator { bounded: false, .. });
-                if !bounded {
-                    self.splice(vec![Node::Large {
-                        placement: Default::default(),
-                        symbol,
-                        lower: None,
-                        upper: None,
-                    }]);
-                    self.splice(trailing);
-                    return Ok(());
-                }
-                (
-                    Node::Large {
-                        placement: Default::default(),
-                        symbol,
-                        lower: Some(lower),
-                        upper: Some(upper),
-                    },
-                    target,
-                )
-            }
-            Template::Matrix { rows, columns } | Template::StyledMatrix { rows, columns, .. } => {
-                if rows == 0 || columns == 0 || rows > 16 || columns > 16 {
-                    return Err(Error::new("Matrix dimensions must be in 1..=16"));
-                }
-                let style = if let Template::StyledMatrix { style, .. } = template {
-                    style
-                } else {
-                    MatrixStyle::Brackets
-                };
-                if style == MatrixStyle::Cases && columns != 2 {
-                    return Err(Error::new("Cases need two columns"));
-                }
-                let mut cells: Vec<Vec<Row>> = (0..rows)
-                    .map(|_| (0..columns).map(|_| self.new_row(vec![])).collect())
-                    .collect();
-                let target = cells[0][0].id;
-                cells[0][0].nodes = selected;
-                (Node::Matrix { cells, style }, target)
-            }
-            Template::Text(text) => {
-                self.splice(vec![Node::Text { text }]);
-                return Ok(());
-            }
-        };
-        self.splice(vec![node]);
-        let at = self.state.cursor.offset;
-        self.current_mut().nodes.splice(at..at, trailing);
-        let offset = if matches!(
-            template,
-            Template::Parentheses
-                | Template::Brackets
-                | Template::Braces
-                | Template::Absolute
-                | Template::Floor
-                | Template::Ceiling
-                | Template::Norm
-                | Template::Angle
-        ) {
-            0
-        } else {
-            self.row(target).nodes.len()
-        };
-        self.state.cursor = Position {
-            row: target,
-            offset,
-        };
-        self.state.anchor = None;
-        Ok(())
-    }
     fn resize_matrix(&mut self, row_delta: i32, column_delta: i32) -> Result<(), Error> {
         let mut child = self.state.cursor.row;
         while let Some((parent, index)) = self.state.root.parent(child) {
@@ -1761,8 +892,18 @@ impl Editor {
                         "Remove cell contents before shrinking the matrix",
                     ));
                 }
+                let (r, c) = fields::matrix_coordinates(cells, child).expect("matrix cell");
+                // Keep the unaffected coordinate when shrinking removes the active cell.
+                // If the cell survives, retain the caret even inside a nested field.
+                let target = cells[r.min(rows - 1)][c.min(columns - 1)].id;
                 let mut cells = cells.clone();
                 let style = *style;
+                if target != child {
+                    self.state.cursor = Position {
+                        row: target,
+                        offset: 0,
+                    };
+                }
                 cells.truncate(rows);
                 for row in &mut cells {
                     row.truncate(columns);
@@ -1773,22 +914,11 @@ impl Editor {
                 while cells.len() < rows {
                     cells.push((0..columns).map(|_| self.new_row(vec![])).collect());
                 }
-                let cursor_exists = cells
-                    .iter()
-                    .flatten()
-                    .any(|cell| cell.find(self.state.cursor.row).is_some());
-                let fallback = cells[rows - 1][columns - 1].id;
                 self.state
                     .root
                     .find_mut(parent)
                     .expect("matrix parent")
                     .nodes[index] = Node::Matrix { cells, style };
-                if !cursor_exists {
-                    self.state.cursor = Position {
-                        row: fallback,
-                        offset: 0,
-                    };
-                }
                 self.state.anchor = None;
                 return Ok(());
             }
@@ -1880,19 +1010,15 @@ impl Editor {
                             None
                         }
                     }
-                    Node::Matrix { cells, .. } => {
-                        let cell = cells.iter().enumerate().find_map(|(r, row)| {
-                            row.iter().position(|c| c.id == child_id).map(|c| (r, c))
-                        });
-                        cell.and_then(|(r, c)| {
+                    Node::Matrix { cells, .. } => fields::matrix_coordinates(cells, child_id)
+                        .and_then(|(r, c)| {
                             let next_row = if down {
                                 cells.get(r + 1)
                             } else {
                                 r.checked_sub(1).and_then(|r| cells.get(r))
                             };
                             next_row.map(|row| row[c].id)
-                        })
-                    }
+                        }),
                     _ => None,
                 };
                 if target_row.is_some() {

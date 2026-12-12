@@ -3,7 +3,10 @@
 //! Entries describe notation and editing actions; they do not evaluate expressions.
 use crate::{Action, Template};
 use serde::Deserialize;
-use std::sync::OnceLock;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
 
 /// One function, symbol or structural insertion in the mouse catalog.
 #[derive(Clone, Debug, Deserialize)]
@@ -38,42 +41,101 @@ pub fn entry(id: &str) -> Option<&'static CatalogEntry> {
 /// Whether a complete typed name invokes a built-in structure, function or symbol.
 /// Hosts can hand an unfinished command to the editor without maintaining a
 /// second shortcut vocabulary. Ordinary prose stays host-owned.
+///
+/// ```rust
+/// use slint_math_input::catalog::is_typing_command;
+/// assert!(is_typing_command("epsilon"));
+/// assert!(!is_typing_command("epsil"));
+/// ```
 pub fn is_typing_command(name: &str) -> bool {
-    name.chars().all(|ch| ch.is_ascii_alphabetic())
-        && (typing_template(name).is_some()
-            || function_names().any(|function| function == name)
-            || crate::model::SYMBOLS.iter().any(|(command, _)| {
-                *command == name && (name.len() >= 3 || matches!(name, "pi" | "mu" | "nu" | "xi"))
-            }))
+    typing_commands().lookup(name).is_some()
 }
 
-pub(crate) fn typing_template(name: &str) -> Option<Template> {
-    Some(match name {
-        "sqrt" => Template::Root,
-        "nthroot" => Template::IndexedRoot,
-        "frac" => Template::Fraction,
-        "binom" => Template::Binomial,
-        "ddx" => Template::Derivative {
-            partial: false,
-            order: 1,
-        },
-        "pdiff" => Template::Derivative {
-            partial: true,
-            order: 1,
-        },
-        "hat" => Template::Accent(crate::Accent::Hat),
-        "bar" => Template::Accent(crate::Accent::Bar),
-        "vec" => Template::Accent(crate::Accent::Vector),
-        "sum" => Template::Sum,
-        "prod" => Template::Product,
-        "int" => Template::Integral,
-        _ => Template::LargeOperator {
-            symbol: crate::model::LARGE_OPERATORS
-                .iter()
-                .find(|(command, _)| *command == name)?
-                .1,
-            bounded: true,
-        },
+pub(crate) enum Command {
+    Symbol(&'static str),
+    Template(Template),
+    Function(&'static str),
+}
+
+/// Both the host query and the editor use the same vocabulary and priorities.
+pub(crate) struct TypingCommands {
+    names: HashMap<&'static str, Command>,
+    prefixes: HashSet<&'static str>,
+    pub(crate) longest: usize,
+}
+
+impl TypingCommands {
+    pub(crate) fn lookup(&self, name: &str) -> Option<&Command> {
+        self.names.get(name)
+    }
+
+    pub(crate) fn prefix(&self, text: &str) -> Option<&'static str> {
+        self.prefixes.get(text).copied()
+    }
+}
+
+pub(crate) fn typing_commands() -> &'static TypingCommands {
+    static COMMANDS: OnceLock<TypingCommands> = OnceLock::new();
+    COMMANDS.get_or_init(|| {
+        let mut names: HashMap<_, _> = function_names()
+            .map(|name| (name, Command::Function(name)))
+            .collect();
+        for (name, template) in [
+            ("sqrt", Template::Root),
+            ("nthroot", Template::IndexedRoot),
+            ("frac", Template::Fraction),
+            ("binom", Template::Binomial),
+            (
+                "ddx",
+                Template::Derivative {
+                    partial: false,
+                    order: 1,
+                },
+            ),
+            (
+                "pdiff",
+                Template::Derivative {
+                    partial: true,
+                    order: 1,
+                },
+            ),
+            ("hat", Template::Accent(crate::Accent::Hat)),
+            ("bar", Template::Accent(crate::Accent::Bar)),
+            ("vec", Template::Accent(crate::Accent::Vector)),
+        ] {
+            names.insert(name, Command::Template(template));
+        }
+        for operator in crate::model::LargeOperator::ALL {
+            names.insert(
+                operator.command,
+                Command::Template(Template::LargeOperator {
+                    symbol: operator.symbol,
+                    bounded: true,
+                }),
+            );
+        }
+        // Symbols take priority over functions with the same spelling (beta, gamma).
+        for &(name, symbol) in crate::model::SYMBOLS {
+            if name.bytes().all(|c| c.is_ascii_alphabetic())
+                && (name.len() >= 3 || matches!(name, "pi" | "mu" | "nu" | "xi"))
+            {
+                names.insert(name, Command::Symbol(symbol));
+            }
+        }
+        let longest = names.keys().map(|name| name.len()).max().unwrap_or(0);
+        let prefixes = names
+            .keys()
+            .flat_map(|&name| {
+                name.char_indices()
+                    .skip(1)
+                    .map(move |(end, _)| &name[..end])
+            })
+            .collect();
+        TypingCommands {
+            names,
+            prefixes,
+            longest,
+        }
     })
 }
 

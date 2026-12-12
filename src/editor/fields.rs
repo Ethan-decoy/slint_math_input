@@ -114,6 +114,13 @@ pub(super) fn horizontal_fields(node: &Node) -> Option<impl DoubleEndedIterator<
     }
 }
 
+pub(super) fn matrix_coordinates(cells: &[Vec<Row>], child: u64) -> Option<(usize, usize)> {
+    cells
+        .iter()
+        .enumerate()
+        .find_map(|(r, row)| row.iter().position(|cell| cell.id == child).map(|c| (r, c)))
+}
+
 pub(super) fn adjacent<'a>(
     mut fields: impl DoubleEndedIterator<Item = &'a Row>,
     current: u64,

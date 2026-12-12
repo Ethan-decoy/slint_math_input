@@ -33,12 +33,13 @@ times with `save_draft_to`, or store the returned JSON in your own persistence l
 
 ## Register the Slint library
 
-Until a package is published, depend on a local checkout. A host using `build.rs`
-can register the entry point as a Slint library:
+Until a package is published, depend on a local checkout. The following desktop
+host uses Winit and the software renderer. Set both path dependencies in
+`Cargo.toml` to the checkout that contains the library's `Cargo.toml`.
 
 ```toml
 [dependencies]
-slint = "=1.18.1"
+slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-software", "accessibility"] }
 slint-math-input = { path = "../slint_math_input", default-features = false, features = ["slint-ui"] }
 
 [build-dependencies]
@@ -46,14 +47,19 @@ slint-build = "=1.18.1"
 slint-math-input = { path = "../slint_math_input", default-features = false }
 ```
 
+Register the library and compile the host window in `build.rs`.
+
 ```rust,ignore
-// build.rs
-let libraries = std::collections::HashMap::from([
-    ("math-input".into(), slint_math_input::slint_library_path()),
-]);
-let config = slint_build::CompilerConfiguration::new().with_library_paths(libraries);
-slint_build::compile_with_config("ui/app.slint", config).unwrap();
+fn main() {
+    let libraries = std::collections::HashMap::from([
+        ("math-input".into(), slint_math_input::slint_library_path()),
+    ]);
+    let config = slint_build::CompilerConfiguration::new().with_library_paths(libraries);
+    slint_build::compile_with_config("ui/app.slint", config).unwrap();
+}
 ```
+
+Save the following window as `ui/app.slint`.
 
 ```slint
 import { MathEditor, MathView } from "@math-input";
@@ -90,6 +96,11 @@ handles in callbacks. Explicitly map the controller's `ViewData` to your
 host-generated `MathView`; the mapping uses only primitives and `slint::Image`:
 
 ```rust,ignore
+use slint::ComponentHandle;
+use slint_math_input::{Error, gui::MathInputController};
+
+slint::include_modules!();
+
 fn refresh(ui: &App, controller: &MathInputController) -> Result<(), Error> {
     let data = controller.view(ui.window().scale_factor())?;
     ui.set_formula(MathView {
@@ -106,13 +117,73 @@ fn refresh(ui: &App, controller: &MathInputController) -> Result<(), Error> {
 }
 ```
 
+For a runnable host, put the Rust block above and the following block together
+in `src/main.rs`. This example prints the exported expression on submit and
+reports editing or rendering errors on stderr.
+
+```rust,ignore
+use std::{cell::RefCell, rc::Rc};
+
+#[derive(Clone)]
+struct Host {
+    ui: slint::Weak<App>,
+    controller: Rc<RefCell<MathInputController>>,
+}
+
+impl Host {
+    fn update<T>(&self, edit: impl FnOnce(&mut MathInputController) -> T) -> T {
+        let mut controller = self.controller.borrow_mut();
+        let result = edit(&mut controller);
+        if let Some(error) = &controller.error {
+            eprintln!("{error}");
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            if let Err(error) = refresh(&ui, &controller) {
+                eprintln!("{error}");
+            }
+        }
+        result
+    }
+}
+
+fn connect(ui: &App, controller: Rc<RefCell<MathInputController>>) {
+    let host = Host { ui: ui.as_weak(), controller };
+    let input = host.clone();
+    ui.on_committed(move |text| input.update(|c| c.insert(&text)));
+    let keyboard = host.clone();
+    ui.on_key(move |text, ctrl, shift, alt| {
+        keyboard.update(|c| c.key(&text, ctrl, shift, alt))
+    });
+    let pointer = host.clone();
+    ui.on_place(move |x, y, extend| pointer.update(|c| c.pointer(x, y, extend)));
+    ui.on_keypad(move |token, extend| host.update(|c| c.keypad(&token, extend)));
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ui = App::new()?;
+    let controller = Rc::new(RefCell::new(MathInputController::new()));
+    refresh(&ui, &controller.borrow())?;
+    connect(&ui, controller.clone());
+    ui.on_submit(move || match controller.borrow().editor.latex() {
+        Ok(source) => println!("{source}"),
+        Err(error) => eprintln!("{error}"),
+    });
+    ui.invoke_focus_formula();
+    ui.run()?;
+    Ok(())
+}
+```
+
 Route `committed` to `controller.insert`, `key` to `controller.key`, `place` to
 `controller.pointer` and `keypad` to `controller.keypad`, then refresh the view after
 each operation. `MathEditor` restores input focus after its keypad actions. Return the boolean
-from `key`: unconsumed events must reach Slint and the host. Refresh after changing
+from `key` so the surface can route unconsumed events. Refresh after changing
 font size, restoring drafts or importing content as well. On a device scale-factor
 change, request a new view at the new density. The controller caches formula pixels
 and layout for cursor-only changes; caret blinking stays entirely in Slint.
+Use `ViewData.font_size` for the native input. It includes the same size limits
+as layout. `ViewData.spoken` describes the current structure in English, including
+the ends of operator bounds and annotations. Its wording may evolve.
 
 `controller.error` contains the latest recoverable editing/clipboard error. A
 rendering error is returned by `view`; keep the prior view and let the user save
@@ -120,11 +191,18 @@ the draft if rendering exceeds a resource limit. A host can compare draft/source
 before and after a callback to emit its own content-changed event. Focus changes
 are exposed by `MathInput.focus-changed` and `has-focus`.
 
-Enter emits a submit **intent**. The host decides whether incomplete or empty
+Enter emits one submit **intent** per press, even with key repeat enabled.
+The host decides whether incomplete or empty
 content is acceptable and whether to perform a business action. Tab/Escape are
 consumed only inside a structure by the standard controller. Do not put business
 submission in the text-commit callback. Native IME candidate confirmation still
 requires platform verification before enabling Enter-to-submit in production.
+
+Slint maps Command on macOS to the control modifier. `MathInput` ignores
+Slint Meta combinations and prevents unhandled Ctrl+Alt clipboard and history
+shortcuts from acting on its native commit buffer. To reserve Meta combinations
+for an application command, handle them first in an outer `FocusScope` using
+`capture-key-pressed`. Printable AltGr input still passes through the text input.
 
 ## Arranging the mathematical keypad yourself
 
@@ -197,7 +275,7 @@ and TextInput, or committed text will be duplicated.
 ## Optional continuous structure typing
 
 Set `controller.editor.structured_typing = true` to opt into typed `log` base/argument
-templates and `lim` conditions. Existing hosts retain the default behavior.
+templates and `lim`, `limsup` and `liminf` conditions. Existing hosts retain the default behavior.
 `log(x)` omits an explicit base; `log_2(x)` and grouped bases remain supported.
 The logarithm catalog entries use the same construct as typing.
 
@@ -221,6 +299,10 @@ Redo restores the template and how the next key continues it. A batch of typed
 text follows the same editing rules as individual keys and has one undo step.
 
 Use `catalog::is_typing_command()` when handing unfinished native text to SMI.
+In both modes, a completed short name expands immediately. Continued typing can
+extend it into a longer name, such as `subset` followed by `eq` for `⊆`. An
+explicit backslash before a command keeps a coefficient separate in `a\sinh`.
+To insert literal LaTeX without shortcut expansion, use `paste_latex`.
 Keep prose and application submission policy in the host. Configure the host's
 typing policy after creating an editor from a draft. Shortcut matching buffers
 before a delimiter is entered are session-local. See [draft versions](support.md#drafts-and-latex)
@@ -256,6 +338,12 @@ maintained default window. It embeds `MathEditor` using the same interface avail
 to other hosts. [examples/support/mod.rs](../examples/support/mod.rs) wires its
 controller, source inspector, draft persistence and submit reporting; the small
 [demo entry point](../examples/demo.rs) launches that solution.
+
+The default adapter calls `sync-latex(source, imported)` when refreshing the view.
+Pass `true` after a successful import to show the canonical source and focus the
+formula. A failed import leaves the source field ready for correction. Navigation
+and zoom preserve pending source edits. Changing the formula replaces those edits
+with the updated LaTeX preview.
 
 Copy and adapt this wiring to replace the container, toolbars or storage policy.
 For embedding, use `MathEditor` in your own window; importing it does not create

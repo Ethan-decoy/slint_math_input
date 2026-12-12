@@ -55,6 +55,8 @@ On Debian/Ubuntu, install `pkg-config`, `libfontconfig1-dev`, `libxkbcommon-dev`
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --no-default-features
+cargo test --locked --no-default-features --features slint-ui
 cargo test --locked --all-features
 cargo doc --locked --no-deps
 cargo package --locked

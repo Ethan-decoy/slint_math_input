@@ -184,6 +184,101 @@ fn clicking_outside_the_formula_keeps_text_out_of_nested_slots() {
 }
 
 #[test]
+fn wide_root_degrees_stay_clickable_to_the_left_of_the_radicand() {
+    for degree in ["3", "n+1", "1000000000", r"\frac{n+1}{2}", r"\sqrt[n+1]{3}"] {
+        let source = format!(r"\sqrt[{degree}]{{x}}");
+        for size in [18.0, 32.0, 60.0] {
+            let mut editor = editor_from_latex(&source, size);
+            editor.apply(Action::RootHome(false)).unwrap();
+            editor.apply(Action::Move(Direction::Right, false)).unwrap();
+            editor.apply(Action::End(false)).unwrap();
+            let end = editor.cursor();
+            editor.apply(Action::Move(Direction::Right, false)).unwrap();
+            let layout = editor.layout();
+            let index = layout.caret(end).unwrap().rect;
+            let body = layout.caret(editor.cursor()).unwrap().rect;
+            assert!(
+                index.x < body.x,
+                "{source} at {size}px: {index:?}, {body:?}"
+            );
+
+            click_near_caret(&mut editor, end, 0.0, 0.5);
+            assert_eq!(editor.cursor(), end, "{source} at {size}px");
+            type_text(&mut editor, "y");
+            assert_eq!(editor.latex().unwrap(), format!(r"\sqrt[{degree}y]{{x}}"));
+        }
+    }
+}
+
+#[test]
+fn tall_side_limits_fit_inside_the_operator_and_stay_separate() {
+    let matrix = r"\begin{matrix}1\\2\\3\\4\\5\end{matrix}";
+    for operator in [r"\int", r"\sum\nolimits"] {
+        for size in [12.0, 32.0, 60.0] {
+            let mut ed = editor_from_latex(&format!(r"{operator}_{{{matrix}}}^{{{matrix}}}"), size);
+            let layout = ed.layout();
+            let outer = layout.range_rects(ed.cursor().row, 0, 1)[0];
+            ed.apply(Action::Move(Direction::Left, false)).unwrap();
+            let upper = layout.range_rects(ed.cursor().row, 0, 1)[0];
+            ed.apply(Action::RootHome(false)).unwrap();
+            ed.apply(Action::Move(Direction::Right, false)).unwrap();
+            let lower = layout.range_rects(ed.cursor().row, 0, 1)[0];
+            assert!(
+                upper.y + upper.height <= lower.y,
+                "{operator}: {upper:?} {lower:?}"
+            );
+            assert!(outer.y <= upper.y && lower.y + lower.height <= outer.y + outer.height + 0.01);
+        }
+    }
+}
+
+#[test]
+fn a_single_tall_script_keeps_every_cell_visible_and_editable() {
+    for base in [r"\int", r"\sum\nolimits", "x"] {
+        for marker in ["_", "^"] {
+            let source = format!(r"{base}{marker}{{\begin{{matrix}}1\\2\\3\\4\\5\end{{matrix}}}}");
+            let editor = editor_from_latex(&source, 60.0);
+            let root = editor.cursor().row;
+            let layout = editor.layout();
+            let selection = layout.range_rects(root, 0, 1)[0];
+            for caret in &layout.carets {
+                let rect = caret.rect;
+                assert!(
+                    rect.y >= 0.0 && rect.y + rect.height <= layout.height,
+                    "{source}: {rect:?}"
+                );
+                if caret.position.row != root {
+                    assert!(
+                        selection.y <= rect.y
+                            && rect.y + rect.height <= selection.y + selection.height,
+                        "{source}: {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn text_with_missing_glyphs_fits_before_the_end_caret() {
+    let editor = editor_from_latex(r"\text{中文中文中文x}", 32.0);
+    for scale in [1.0, 2.0] {
+        let image = editor.render(scale).unwrap();
+        let end = image.layout.caret(editor.cursor()).unwrap().rect.x;
+        let rightmost_pixel = image
+            .pixels
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, pixel)| pixel[3] > 0)
+            .map(|(i, _)| i % image.pixel_width as usize)
+            .max()
+            .unwrap();
+        let ink = rightmost_pixel as f32 / scale;
+        assert!(ink <= end + 1.0, "scale {scale}: ink {ink}, caret {end}");
+    }
+}
+
+#[test]
 fn empty_script_bases_remain_fillable_by_pointer() {
     let mut editor = editor_from_latex("{}_{b}", 32.0);
     editor.apply(Action::RootHome(false)).unwrap();

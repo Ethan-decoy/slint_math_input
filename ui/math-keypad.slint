@@ -24,11 +24,23 @@ component MathKeyButton inherits Rectangle {
     accessible-checked: checked;
     accessible-action-default => { root.activate(); }
     private property <bool> highlighted: primary || checked;
+    private property <bool> space-held;
+    private property <bool> pressed: touch.pressed || space-held;
     // Opaque local colors stay legible when a host uses a dark system palette.
-    background: !enabled ? #e4e9ee : highlighted ? (touch.pressed ? #10466b : touch.has-hover ? #145884 : #17659d) : (touch.pressed ? #d9e6f0 : touch.has-hover ? #edf4f9 : white);
+    background: !enabled ? #e4e9ee : highlighted ? (pressed ? #10466b : touch.has-hover ? #145884 : #17659d) : (pressed ? #d9e6f0 : touch.has-hover ? #edf4f9 : white);
     border-radius: 4px;
     border-width: focus.has-focus ? 2px : 1px;
     border-color: focus.has-focus ? #1166a2 : highlighted ? #17659d : #aabac6;
+    // The blue focus border alone disappears against an active button.
+    if focus.has-focus && highlighted: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: root.width - 4px;
+        height: root.height - 4px;
+        border-radius: 2px;
+        border-width: 1.5px;
+        border-color: white;
+    }
     function activate() {
         if root.enabled {
             if root.checkable { root.checked = !root.checked; }
@@ -53,11 +65,29 @@ component MathKeyButton inherits Rectangle {
         clicked => { root.activate(); }
     }
     focus := FocusScope {
-        width: 0px;
-        height: 0px;
+        // ScrollView reveals this rectangle on Tab. Keep the entire key
+        // visible while leaving pointer activation to the TouchArea.
+        width: root.width;
+        height: root.height;
+        focus-on-click: false;
         enabled: root.enabled;
+        focus-lost(reason) => { root.space-held = false; }
         key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
+            if event.text == Key.Return {
+                if !event.repeat { root.activate(); }
+                return accept;
+            }
+            // Keep Space repeats here until release. Activating sooner
+            // would send those repeats to the newly focused formula.
+            if event.text == Key.Space {
+                if !event.repeat { root.space-held = true; }
+                return accept;
+            }
+            return reject;
+        }
+        key-released(event) => {
+            if event.text == Key.Space && root.space-held {
+                root.space-held = false;
                 root.activate();
                 return accept;
             }
